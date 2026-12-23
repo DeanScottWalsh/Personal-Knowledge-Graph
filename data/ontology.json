@@ -20,6 +20,19 @@
           "high": null,
           "unit": "",
           "choices": []
+        },
+        {
+          "name": "status",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            "active",
+            "idle",
+            "closed"
+          ]
         }
       ]
     },
@@ -56,7 +69,14 @@
           "low": null,
           "high": null,
           "unit": "",
-          "choices": []
+          "choices": [
+            "leisure",
+            "health & fitness",
+            "social",
+            "family",
+            "work",
+            "spirituality"
+          ]
         },
         {
           "name": "description",
@@ -108,6 +128,33 @@
           "name": "name",
           "type": "str",
           "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "email",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "phone",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "address",
+          "type": "str",
+          "required": false,
           "low": null,
           "high": null,
           "unit": "",
@@ -323,7 +370,10 @@
           "choices": [
             "read",
             "watched",
-            "performed"
+            "performed",
+            "liked",
+            "visited",
+            "other"
           ]
         },
         {
@@ -637,11 +687,17 @@
         {
           "name": "regularity",
           "type": "str",
-          "required": false,
+          "required": true,
           "low": null,
           "high": null,
           "unit": "",
-          "choices": []
+          "choices": [
+            "never",
+            "rarely",
+            "sometimes",
+            "often",
+            "always"
+          ]
         }
       ]
     },
@@ -693,6 +749,12 @@
       "name": "RELATED_TO",
       "source": "Activity",
       "target": "Organisation",
+      "properties": []
+    },
+    {
+      "name": "SUPPORTS",
+      "source": "Goal",
+      "target": "Goal",
       "properties": []
     }
   ]

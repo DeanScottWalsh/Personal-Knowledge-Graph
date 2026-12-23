@@ -31,7 +31,8 @@ venv\Scripts\python.exe src\gui.py
 
 - **Ontology tab:** edit node types and relationship types as plain text. *Apply* checks the text, *Save* writes `data/ontology.json`, and *Reset to defaults* returns to the ontology in `src/ontology.py`.
 - **Data tab:** add nodes and relationships in the form at the top. The form offers only the labels and relationships the current ontology defines.
-- **Editing data:** click a node or relationship in the list to load its current values into the form, change them and choose *Save changes*.
+- **Editing data:** click a node or relationship in the list to load its current values into the form, change them and choose *Save changes*. The bold line above the form shows whether you are adding or editing, and *Cancel* returns to adding.
+- **Relationships follow the node:** *Save changes* rewrites the existing node; it does not create a new one. If the node is in relationships and you change its name or labels, the program shows those relationships and asks you to confirm. It refuses a label change that would leave a relationship the ontology does not allow. To add a node that resembles an existing one, choose *Cancel* first.
 - **Saving data:** *Save to database* writes everything listed in the Data tab to `data/graph.db`, replacing its previous content. *Load from database* reads it back.
 - **Data checks:** saving is refused if a node uses a label the ontology does not define, a required property is empty, a value does not fit its type or range, or a relationship joins two labels the ontology does not allow.
 

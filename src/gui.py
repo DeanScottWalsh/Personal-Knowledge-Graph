@@ -359,6 +359,8 @@ class DataTab(ttk.Frame):
         for text, value in (("Node", "node"), ("Relationship", "relationship")):
             ttk.Radiobutton(top, text=text, value=value, variable=self.kind, command=self.on_kind_change).pack(side="left", padx=8)
 
+        self.mode = tk.StringVar()
+        ttk.Label(self, textvariable=self.mode, anchor="w", font=("Segoe UI", 10, "bold")).pack(fill="x", padx=8, pady=2)
         self.form = ttk.Frame(self)
         self.form.pack(fill="x", padx=8, pady=4)
         self.build_form()
@@ -421,16 +423,32 @@ class DataTab(ttk.Frame):
             self.build_node_form(ontology)
         else:
             self.build_relationship_form(ontology)
+        self.update_mode()
+
+    def update_mode(self):
+        if self.is_editing("node"):
+            self.mode.set(f"Editing node {self.node_title(self.editing[1])}. Save changes replaces this node.")
+        elif self.is_editing("relationship"):
+            self.mode.set(f"Editing relationship {self.describe_relationship(self.editing[1])}. Save changes replaces it.")
+        elif self.kind.get() == "node":
+            self.mode.set("Adding a new node. It is created only when you click Add node.")
+        else:
+            self.mode.set("Adding a new relationship. It is created only when you click Add relationship.")
 
     def on_kind_change(self):
-        self.editing = None
-        self.build_form()
+        if self.editing is not None:
+            self.cancel_editing()
+        else:
+            self.build_form()
 
     def cancel_editing(self):
         self.editing = None
         self.entries = {}
         self.prop_values = {}
         self.rel_prop_values = {}
+        self.from_choice.set("")
+        self.to_choice.set("")
+        self.rel_index = None
         self.build_form()
 
     def build_node_form(self, ontology):
@@ -448,7 +466,10 @@ class DataTab(ttk.Frame):
         self.props_frame.grid(row=0, column=1, rowspan=2, sticky="nw", padx=16)
         self.build_property_entries(self.props_frame, self.node_properties(ontology), self.prop_values, "node")
         if self.is_editing("node"):
-            ttk.Button(self.form, text="Save changes", command=self.save_node).grid(row=2, column=0, sticky="w", pady=4)
+            buttons = ttk.Frame(self.form)
+            buttons.grid(row=2, column=0, sticky="w", pady=4)
+            ttk.Button(buttons, text="Save changes", command=self.save_node).pack(side="left")
+            ttk.Button(buttons, text="Cancel", command=self.cancel_editing).pack(side="left", padx=4)
         else:
             ttk.Button(self.form, text="Add node", command=self.add_node).grid(row=2, column=0, sticky="w", pady=4)
 
@@ -537,7 +558,28 @@ class DataTab(ttk.Frame):
         except ValueError as error:
             self.status.set(f"Changes not saved: {error}")
             return
-        node["labels"] = tuple(self.selected_labels)
+        labels = tuple(self.selected_labels)
+        if labels != node["labels"]:
+            problem = self.label_change_problem(node, labels)
+            if problem:
+                self.status.set(f"Changes not saved: {problem}")
+                return
+        old_title = self.node_title(node)
+        new_title = self.node_title({**node, "labels": labels, "props": props})
+        linked = self.relationships_of(node)
+        if linked and (labels != node["labels"] or new_title != old_title):
+            shown = "\n".join(self.describe_relationship(rel) for rel in linked[:5])
+            if len(linked) > 5:
+                shown += f"\n... and {len(linked) - 5} more"
+            if not messagebox.askyesno(
+                "Edit existing node",
+                f"This replaces the existing node {old_title} with {new_title}.\n\n"
+                f"It does not add a new node. Its {len(linked)} relationship(s) now show it this way:\n\n"
+                f"{shown}\n\nMake this change?",
+            ):
+                self.status.set("No changes made")
+                return
+        node["labels"] = labels
         node["props"] = props
         self.editing = None
         self.refresh_tree()
@@ -562,7 +604,10 @@ class DataTab(ttk.Frame):
         self.rel_props_frame = ttk.Frame(self.form)
         self.rel_props_frame.grid(row=2, column=0, columnspan=2, sticky="w", padx=16)
         if self.is_editing("relationship"):
-            ttk.Button(self.form, text="Save changes", command=self.save_relationship).grid(row=3, column=0, sticky="w", pady=4)
+            buttons = ttk.Frame(self.form)
+            buttons.grid(row=3, column=0, sticky="w", pady=4)
+            ttk.Button(buttons, text="Save changes", command=self.save_relationship).pack(side="left")
+            ttk.Button(buttons, text="Cancel", command=self.cancel_editing).pack(side="left", padx=4)
         else:
             ttk.Button(self.form, text="Add relationship", command=self.add_relationship).grid(row=3, column=0, sticky="w", pady=4)
         self.rel_entries = {}
@@ -577,6 +622,9 @@ class DataTab(ttk.Frame):
         return self.relationships_available[index]
 
     def on_rel_change(self, event=None):
+        if event is not None and not self.is_editing("relationship"):
+            self.from_choice.set("")
+            self.to_choice.set("")
         for child in self.endpoint_frame.winfo_children():
             child.destroy()
         for child in self.rel_props_frame.winfo_children():
@@ -643,6 +691,12 @@ class DataTab(ttk.Frame):
         self.relationships.append({"source": from_id, "type": rel_name, "target": to_id, "props": props})
         self.refresh_tree()
         self.status.set(f"Added {from_id} -[{rel_name}]-> {to_id}")
+        self.entries = {}
+        self.rel_prop_values = {}
+        self.from_choice.set("")
+        self.to_choice.set("")
+        self.rel_index = None
+        self.build_form()
 
     def save_relationship(self):
         rel = self.editing[1]
@@ -651,6 +705,15 @@ class DataTab(ttk.Frame):
         except ValueError as error:
             self.status.set(f"Changes not saved: {error}")
             return
+        if (from_id, rel_name, to_id) != (rel["source"], rel["type"], rel["target"]):
+            new = {"source": from_id, "type": rel_name, "target": to_id, "props": props}
+            if not messagebox.askyesno(
+                "Edit existing relationship",
+                f"This replaces the existing relationship\n{self.describe_relationship(rel)}\n\nwith\n"
+                f"{self.describe_relationship(new)}\n\nIt does not add a new relationship. Make this change?",
+            ):
+                self.status.set("No changes made")
+                return
         rel.update({"source": from_id, "type": rel_name, "target": to_id, "props": props})
         self.editing = None
         self.refresh_tree()
@@ -686,6 +749,7 @@ class DataTab(ttk.Frame):
             self.selected_labels = list(node["labels"])
             self.prop_values = {name: format_value(value) for name, value in node["props"].items()}
             self.build_form()
+            self.status.set(f"Editing {self.node_title(node)}. Change its values, then choose Save changes or Cancel.")
         else:
             index = int(ref)
             if index >= len(self.relationships):
@@ -703,6 +767,7 @@ class DataTab(ttk.Frame):
                 self.status.set(f"{self.describe_relationship(rel)} is not allowed by the current ontology, so it cannot be edited")
                 return
             self.build_form()
+            self.status.set(f"Editing {self.describe_relationship(rel)}. Change its values, then choose Save changes or Cancel.")
 
     def relationship_index(self, rel):
         source = self.node_by_id(rel["source"])
@@ -741,6 +806,32 @@ class DataTab(ttk.Frame):
             self.cancel_editing()
         if self.kind.get() == "relationship" and hasattr(self, "rel_combo"):
             self.on_rel_change()
+
+    def relationships_of(self, node):
+        return [rel for rel in self.relationships if node["id"] in (rel["source"], rel["target"])]
+
+    def label_change_problem(self, node, new_labels):
+        for rel in self.relationships_of(node):
+            pairs = []
+            if rel["source"] == node["id"]:
+                other = self.node_by_id(rel["target"])
+                if other is not None:
+                    pairs.append((new_labels, other["labels"]))
+            if rel["target"] == node["id"]:
+                other = self.node_by_id(rel["source"])
+                if other is not None:
+                    pairs.append((other["labels"], new_labels))
+            for source_labels, target_labels in pairs:
+                allowed = any(
+                    rt.name == rel["type"] and rt.source in source_labels and rt.target in target_labels
+                    for rt in self.ontology().relationship_types
+                )
+                if not allowed:
+                    return (
+                        f"{self.describe_relationship(rel)} is not allowed by the ontology for "
+                        f"a node labelled {'/'.join(new_labels)}. Change or delete that relationship first."
+                    )
+        return None
 
     def validate_data(self):
         ontology = self.ontology()
