@@ -1,0 +1,699 @@
+{
+  "nodes": [
+    {
+      "name": "Project",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "description",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Question",
+      "properties": [
+        {
+          "name": "is",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Activity",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "type",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "description",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Topic",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "description",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "keywords",
+          "type": "list",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Person",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Goal",
+      "properties": [
+        {
+          "name": "is",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Idea",
+      "properties": [
+        {
+          "name": "is",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Resource",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "url",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "type",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            "movie",
+            "pdf",
+            "article",
+            "folder youTubeVideo",
+            "website",
+            "webpage",
+            "bookmark"
+          ]
+        },
+        {
+          "name": "description",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "keywords",
+          "type": "list",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "publishedDate",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "savedDate",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Genre",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Notes",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "fileType",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            ".pdf",
+            ".md. .docx",
+            ".txt"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Organisation",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "type",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "telephone",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "address",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "email",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Interaction",
+      "properties": [
+        {
+          "name": "type",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            "read",
+            "watched",
+            "performed"
+          ]
+        },
+        {
+          "name": "dateTimeAdded",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "name": "ABOUT",
+      "source": "Question",
+      "target": "Project",
+      "properties": []
+    },
+    {
+      "name": "ABOUT",
+      "source": "Question",
+      "target": "Topic",
+      "properties": []
+    },
+    {
+      "name": "ABOUT",
+      "source": "Question",
+      "target": "Activity",
+      "properties": []
+    },
+    {
+      "name": "HAS",
+      "source": "Question",
+      "target": "Goal",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "SUBTOPIC_OF",
+      "source": "Topic",
+      "target": "Topic",
+      "properties": []
+    },
+    {
+      "name": "RELATED_TO",
+      "source": "Topic",
+      "target": "Topic",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "RELATED_TO",
+      "source": "Topic",
+      "target": "Activity",
+      "properties": []
+    },
+    {
+      "name": "RELATED_TO",
+      "source": "Topic",
+      "target": "Organisation",
+      "properties": [
+        {
+          "name": "description",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "HAS",
+      "source": "Topic",
+      "target": "Notes",
+      "properties": [
+        {
+          "name": "location",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "ABOUT",
+      "source": "Idea",
+      "target": "Question",
+      "properties": []
+    },
+    {
+      "name": "ABOUT",
+      "source": "Idea",
+      "target": "Topic",
+      "properties": []
+    },
+    {
+      "name": "ABOUT",
+      "source": "Idea",
+      "target": "Project",
+      "properties": []
+    },
+    {
+      "name": "ABOUT",
+      "source": "Idea",
+      "target": "Activity",
+      "properties": []
+    },
+    {
+      "name": "SUPPORTS",
+      "source": "Resource",
+      "target": "Idea",
+      "properties": []
+    },
+    {
+      "name": "SUPPORTS",
+      "source": "Resource",
+      "target": "Goal",
+      "properties": []
+    },
+    {
+      "name": "ABOUT",
+      "source": "Resource",
+      "target": "Topic",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "ABOUT",
+      "source": "Resource",
+      "target": "Project",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "BELONGS_TO",
+      "source": "Resource",
+      "target": "Genre",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "ANSWERS",
+      "source": "Resource",
+      "target": "Question",
+      "properties": []
+    },
+    {
+      "name": "ABOUT",
+      "source": "Resource",
+      "target": "Activity",
+      "properties": []
+    },
+    {
+      "name": "PART_OF",
+      "source": "Project",
+      "target": "Activity",
+      "properties": []
+    },
+    {
+      "name": "HAS",
+      "source": "Project",
+      "target": "Topic",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "HAS",
+      "source": "Project",
+      "target": "Notes",
+      "properties": []
+    },
+    {
+      "name": "HAS",
+      "source": "Project",
+      "target": "Goal",
+      "properties": []
+    },
+    {
+      "name": "HAS",
+      "source": "Person",
+      "target": "Goal",
+      "properties": []
+    },
+    {
+      "name": "INTERESTED_IN",
+      "source": "Person",
+      "target": "Activity",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "INTERESTED_IN",
+      "source": "Person",
+      "target": "Topic",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "INTERESTED_IN",
+      "source": "Person",
+      "target": "Genre",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "HAS",
+      "source": "Person",
+      "target": "Question",
+      "properties": []
+    },
+    {
+      "name": "HAS",
+      "source": "Person",
+      "target": "Project",
+      "properties": []
+    },
+    {
+      "name": "DOES",
+      "source": "Person",
+      "target": "Activity",
+      "properties": [
+        {
+          "name": "regularity",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "BELONGS_TO",
+      "source": "Person",
+      "target": "Organisation",
+      "properties": []
+    },
+    {
+      "name": "CREATED",
+      "source": "Person",
+      "target": "Resource",
+      "properties": []
+    },
+    {
+      "name": "SUPPORTS",
+      "source": "Activity",
+      "target": "Goal",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "RELATED_TO",
+      "source": "Activity",
+      "target": "Activity",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "%",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "RELATED_TO",
+      "source": "Activity",
+      "target": "Organisation",
+      "properties": []
+    }
+  ]
+}

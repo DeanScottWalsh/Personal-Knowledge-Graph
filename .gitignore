@@ -1,0 +1,16 @@
+venv/
+__pycache__/
+*.pyc
+
+# Graph data: personal, created by the program on first save
+data/*.db
+data/*.db-journal
+data/*.sqlite
+data/*.sqlite3
+
+# Old backups
+logs/
+
+# Local AI files
+
+.gab-recovery-*

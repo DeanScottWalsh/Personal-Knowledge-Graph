@@ -1,0 +1,847 @@
+import copy
+import json
+import sqlite3
+import unicodedata
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from ontology import (
+    NODE_TYPES,
+    PROPERTY_TYPES,
+    RELATIONSHIP_TYPES,
+    NodeType,
+    Ontology,
+    PropertyDef,
+    RelationshipType,
+    convert_value,
+    range_error,
+    choice_error,
+    value_matches,
+)
+from storage import load_graph, save_graph
+
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+DATA_FILE = DATA_DIR / "ontology.json"
+DATABASE_FILE = DATA_DIR / "graph.db"
+
+
+def clean_text(text):
+    text = unicodedata.normalize("NFKC", text)
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
+def property_text(prop):
+    text = prop.name + ("*" if prop.required else "")
+    parts = []
+    if prop.type != "str":
+        parts.append(prop.type)
+    if prop.low is not None or prop.high is not None:
+        parts.append(f"({prop.low:g}..{prop.high:g})")
+    if prop.unit:
+        parts.append(f"[{prop.unit}]")
+    if prop.choices:
+        parts.append("{" + ", ".join(prop.choices) + "}")
+    return text + (":" + "".join(parts) if parts else "")
+
+
+def format_properties(properties):
+    return ", ".join(property_text(p) for p in properties)
+
+
+def node_line(node_type):
+    return f"{node_type.name}: {format_properties(node_type.properties)}"
+
+
+def rel_line(rel_type):
+    return f"{rel_type.source} {rel_type.name} {rel_type.target}"
+
+
+def rel_definition_line(rel_type):
+    line = rel_line(rel_type)
+    if rel_type.properties:
+        line += f": {format_properties(rel_type.properties)}"
+    return line
+
+
+def to_text(ontology):
+    lines = [node_line(nt) for nt in ontology.node_types]
+    lines.append("")
+    lines.extend(rel_definition_line(rt) for rt in ontology.relationship_types)
+    return "\n".join(lines)
+
+
+def parse_property(part, number):
+    text = part.strip()
+    required = False
+    while text.endswith("*"):
+        required = True
+        text = text[:-1].rstrip()
+    while text.startswith("*"):
+        required = True
+        text = text[1:].lstrip()
+    unit = ""
+    if text.endswith("]"):
+        start = text.rfind("[")
+        if start == -1:
+            raise ValueError(f"line {number}: bad property '{part.strip()}' (unit has no opening [)")
+        unit = text[start + 1:-1].strip()
+        text = text[:start].rstrip()
+    range_text = ""
+    if text.endswith(")"):
+        start = text.rfind("(")
+        if start == -1:
+            raise ValueError(f"line {number}: bad property '{part.strip()}' (range has no opening ()")
+        range_text = text[start + 1:-1]
+        text = text[:start].rstrip()
+    choices_text = ""
+    if text.endswith("}"):
+        start = text.rfind("{")
+        if start == -1:
+            raise ValueError(f"line {number}: bad property '{part.strip()}' (choice list has no opening brace)")
+        choices_text = text[start + 1:-1]
+        text = text[:start].rstrip()
+        if text.endswith(":"):
+            text = text[:-1].rstrip()
+    name, _, prop_type = text.partition(":")
+    name = name.strip()
+    prop_type = prop_type.strip()
+    while name.endswith("*") or name.startswith("*"):
+        required = True
+        name = name.strip("*").strip()
+    while prop_type.endswith("*") or prop_type.startswith("*"):
+        required = True
+        prop_type = prop_type.strip("*").strip()
+    prop_type = prop_type or "str"
+    if not name.isidentifier() or not prop_type.isidentifier():
+        raise ValueError(f"line {number}: bad property '{part.strip()}' (write name, name:type or name:type(low..high)[unit])")
+    if prop_type not in PROPERTY_TYPES:
+        raise ValueError(
+            f"line {number}: unknown type '{prop_type}' for '{name}' "
+            f"(use one of: {', '.join(PROPERTY_TYPES)})"
+        )
+    choices = ()
+    if choices_text:
+        if prop_type != "str":
+            raise ValueError(f"line {number}: '{name}' is a {prop_type}, so it cannot have a choice list")
+        choices = tuple(c.strip() for c in choices_text.split(",") if c.strip())
+        if not choices:
+            raise ValueError(f"line {number}: bad choice list '{{{choices_text}}}' for '{name}' (list at least one value)")
+    if unit and any(ch.isspace() or ch in "[]:,*()" for ch in unit):
+        raise ValueError(f"line {number}: bad unit '[{unit}]' for '{name}' (letters, digits and symbols only)")
+    low = high = None
+    if range_text:
+        if prop_type not in ("int", "float"):
+            raise ValueError(f"line {number}: '{name}' is a {prop_type}, so it cannot have a range")
+        try:
+            low, high = parse_range("(" + range_text + ")")
+        except ValueError:
+            raise ValueError(f"line {number}: bad range '({range_text})' for '{name}' (write lowest..highest, for example 0..100)") from None
+    return PropertyDef(name, prop_type, required, low, high, unit, choices)
+
+
+def parse_range(text):
+    if not text:
+        return None, None
+    low, high = text[1:-1].split("..")
+    return float(low), float(high)
+
+
+
+
+def parse_property_list(text, number):
+    parts = []
+    current = ""
+    depth = 0
+    for ch in text:
+        if ch == "," and depth == 0:
+            parts.append(current)
+            current = ""
+            continue
+        depth += (ch == "{") - (ch == "}")
+        current += ch
+    parts.append(current)
+    return tuple(parse_property(part, number) for part in parts if part.strip())
+
+
+def from_text(text):
+    text = clean_text(text)
+    nodes = []
+    rels = []
+    section = "nodes"
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            section = "rels"
+            continue
+        if section == "nodes":
+            name, _, props = line.partition(":")
+            nodes.append(NodeType(name.strip(), parse_property_list(props, number)))
+        else:
+            definition, _, props_text = line.partition(":")
+            parts = definition.split()
+            if len(parts) != 3:
+                raise ValueError(
+                    f"line {number}: expected 'Source RELATIONSHIP Target' "
+                    "or 'Source RELATIONSHIP Target: prop, prop*'"
+                )
+            rels.append(RelationshipType(parts[1], parts[0], parts[2], parse_property_list(props_text, number)))
+    return Ontology(tuple(nodes), tuple(rels))
+
+
+def load_file(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+
+    def prop_def(p):
+        fields = dict(p)
+        fields["choices"] = tuple(fields.get("choices", ()))
+        return PropertyDef(**fields)
+
+    node_types = tuple(
+        NodeType(n["name"], tuple(prop_def(p) for p in n["properties"])) for n in data["nodes"]
+    )
+    relationship_types = tuple(
+        RelationshipType(r["name"], r["source"], r["target"], tuple(prop_def(p) for p in r.get("properties", [])))
+        for r in data["relationships"]
+    )
+    return Ontology(node_types, relationship_types)
+
+
+def save_file(ontology, path):
+    nodes = [{"name": nt.name, "properties": [vars(p) for p in nt.properties]} for nt in ontology.node_types]
+    relationships = [
+        {
+            "name": rt.name,
+            "source": rt.source,
+            "target": rt.target,
+            "properties": [vars(p) for p in rt.properties],
+        }
+        for rt in ontology.relationship_types
+    ]
+    content = json.dumps({"nodes": nodes, "relationships": relationships}, indent=2)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(content, encoding="utf-8")
+
+
+def parse_value(text, prop):
+    if prop.type == "list":
+        return [part.strip() for part in text.split(",") if part.strip()]
+    value = convert_value(text, prop.type, prop.low, prop.high)
+    problem = choice_error(value, prop.choices)
+    if problem:
+        raise ValueError(problem)
+    return value
+
+
+def check_type(owner, prop, value):
+    if value is None:
+        return
+    if not value_matches(value, prop.type):
+        raise ValueError(f"{owner}: '{prop.name}' must be a {prop.type}, found '{format_value(value)}'")
+    problem = range_error(value, prop.low, prop.high)
+    if problem:
+        raise ValueError(f"{owner}: '{prop.name}' {problem}, found '{format_value(value)}'")
+    problem = choice_error(value, prop.choices)
+    if problem:
+        raise ValueError(f"{owner}: '{prop.name}' {problem}")
+
+
+def format_value(value):
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    return str(value)
+
+
+class EditorTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill="x", padx=8, pady=4)
+        ttk.Label(toolbar, text=f"Nodes:  Name: prop, prop*:required, prop:type (types: {', '.join(PROPERTY_TYPES)})   (one per line, before the blank line)").pack(side="left")
+        ttk.Label(toolbar, text="Relationships:  Source RELATIONSHIP Target: prop, prop*, prop:type(low..high)[unit]").pack(side="left", padx=16)
+        self.text = tk.Text(self, font=("Consolas", 11), undo=True)
+        self.text.pack(fill="both", expand=True, padx=8)
+        self.text.bind("<KeyRelease>", lambda e: self.status.set("Unapplied changes"))
+        bottom = ttk.Frame(self)
+        bottom.pack(fill="x", padx=8, pady=4)
+        ttk.Button(bottom, text="Apply", command=self.apply).pack(side="left")
+        ttk.Button(bottom, text="Save", command=self.save).pack(side="left", padx=4)
+        ttk.Button(bottom, text="Reset to defaults", command=self.reset).pack(side="left")
+        ttk.Button(bottom, text="Open file", command=self.open_file).pack(side="left", padx=16)
+        self.status = tk.StringVar()
+        ttk.Label(self, textvariable=self.status, anchor="w").pack(fill="x", padx=8, pady=4)
+        if DATA_FILE.exists():
+            try:
+                self.show(load_file(DATA_FILE))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                messagebox.showerror("Ontology editor", f"Could not load {DATA_FILE.name}: {error}")
+                self.reset()
+        else:
+            self.reset()
+        self.saved_text = self.editor_text()
+
+    def editor_text(self):
+        return self.text.get("1.0", "end-1c")
+
+    def has_unsaved_changes(self):
+        return self.editor_text() != self.saved_text
+
+    def show(self, ontology):
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", to_text(ontology))
+        self.apply()
+
+    def apply(self):
+        try:
+            ontology = from_text(self.text.get("1.0", "end"))
+            ontology.validate()
+        except ValueError as error:
+            self.status.set(f"Error: {error}")
+            return False
+        self.app.ontology = ontology
+        self.status.set(
+            f"OK: {len(ontology.node_types)} node types, "
+            f"{len(ontology.relationship_types)} relationships"
+        )
+        data_tab = getattr(self.app, "data_tab", None)
+        if data_tab is not None:
+            try:
+                data_tab.validate_data()
+            except ValueError as error:
+                self.status.set(f"Ontology applied, but existing data no longer fits it: {error}")
+        return True
+
+    def save(self):
+        if not self.apply():
+            return
+        save_file(self.app.ontology, DATA_FILE)
+        self.saved_text = self.editor_text()
+        self.status.set(f"Saved to {DATA_FILE.name}")
+
+    def reset(self):
+        self.show(Ontology(NODE_TYPES, RELATIONSHIP_TYPES))
+
+    def open_file(self):
+        path = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            self.show(load_file(path))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            messagebox.showerror("Ontology editor", f"Not a valid ontology file: {error}")
+
+
+class DataTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.nodes = []
+        self.relationships = []
+        self.next_id = 1
+        self.selected_labels = []
+        self.rel_index = None
+        self.prop_values = {}
+        self.rel_prop_values = {}
+        self.entries = {}
+        self.entries_owner = None
+        self.editing = None
+        self.kind = tk.StringVar(value="node")
+        self.rel_choice = tk.StringVar()
+        self.from_choice = tk.StringVar()
+        self.to_choice = tk.StringVar()
+        self.status = tk.StringVar()
+        self.saved_data = ([], [])
+
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=8, pady=4)
+        ttk.Label(top, text="Add:").pack(side="left")
+        for text, value in (("Node", "node"), ("Relationship", "relationship")):
+            ttk.Radiobutton(top, text=text, value=value, variable=self.kind, command=self.on_kind_change).pack(side="left", padx=8)
+
+        self.form = ttk.Frame(self)
+        self.form.pack(fill="x", padx=8, pady=4)
+        self.build_form()
+
+        ttk.Label(self, text="Data (click a row to load it into the form for editing):").pack(anchor="w", padx=8)
+        table_frame = ttk.Frame(self)
+        table_frame.pack(fill="both", expand=True, padx=8)
+        self.tree = ttk.Treeview(table_frame, columns=("kind", "text"), show="headings")
+        self.tree.heading("kind", text="Kind")
+        self.tree.heading("text", text="Item")
+        self.tree.column("kind", width=110)
+        self.tree.column("text", width=640)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.bind("<<TreeviewSelect>>", self.on_item_select)
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", padx=8, pady=4)
+        ttk.Button(buttons, text="Delete selected", command=self.delete_selected).pack(side="left")
+        ttk.Button(buttons, text="Load from database", command=self.load_from_database).pack(side="left", padx=16)
+        ttk.Button(buttons, text="Save to database", command=self.save_to_database).pack(side="left")
+        ttk.Label(self, textvariable=self.status, anchor="w").pack(fill="x", padx=8, pady=4)
+
+    def ontology(self):
+        return self.app.ontology
+
+    def has_unsaved_changes(self):
+        if (self.nodes, self.relationships) != self.saved_data:
+            return True
+        if not self.entries:
+            return False
+        item = self.editing[1] if self.is_editing(self.entries_owner) else None
+        for name, (variable, prop) in self.entries.items():
+            text = variable.get().strip()
+            if item is None:
+                if text:
+                    return True
+            elif text != (format_value(item["props"][name]) if name in item["props"] else ""):
+                return True
+        return False
+
+    def is_editing(self, kind):
+        return self.editing is not None and self.editing[0] == kind
+
+    def clear_form(self):
+        for child in self.form.winfo_children():
+            child.destroy()
+
+    def build_form(self):
+        if self.kind.get() == "node" and self.entries_owner == "node":
+            self.remember_property_values()
+        if self.kind.get() == "relationship" and self.entries_owner == "relationship":
+            for name, (variable, prop) in self.entries.items():
+                if variable.get():
+                    self.rel_prop_values[name] = variable.get()
+        self.clear_form()
+        ontology = self.ontology()
+        if self.kind.get() == "node":
+            self.build_node_form(ontology)
+        else:
+            self.build_relationship_form(ontology)
+
+    def on_kind_change(self):
+        self.editing = None
+        self.build_form()
+
+    def cancel_editing(self):
+        self.editing = None
+        self.entries = {}
+        self.prop_values = {}
+        self.rel_prop_values = {}
+        self.build_form()
+
+    def build_node_form(self, ontology):
+        labels = [nt.name for nt in ontology.node_types]
+        row = self.form
+        ttk.Label(row, text="Labels (select one or more)").grid(row=0, column=0, sticky="w")
+        self.label_list = tk.Listbox(row, selectmode="extended", height=5, exportselection=False)
+        for index, label in enumerate(labels):
+            self.label_list.insert("end", label)
+            if label in self.selected_labels:
+                self.label_list.selection_set(index)
+        self.label_list.grid(row=1, column=0, sticky="w")
+        self.label_list.bind("<<ListboxSelect>>", self.on_labels_change)
+        self.props_frame = ttk.Frame(row)
+        self.props_frame.grid(row=0, column=1, rowspan=2, sticky="nw", padx=16)
+        self.build_property_entries(self.props_frame, self.node_properties(ontology), self.prop_values, "node")
+        if self.is_editing("node"):
+            ttk.Button(self.form, text="Save changes", command=self.save_node).grid(row=2, column=0, sticky="w", pady=4)
+        else:
+            ttk.Button(self.form, text="Add node", command=self.add_node).grid(row=2, column=0, sticky="w", pady=4)
+
+    def node_properties(self, ontology):
+        found = []
+        for label in self.selected_labels:
+            try:
+                node_type = ontology.node_type(label)
+            except KeyError:
+                continue
+            for prop in node_type.properties:
+                if prop.name not in [p.name for p in found]:
+                    found.append(prop)
+        found.sort(key=lambda p: not p.required)
+        return found
+
+    def on_labels_change(self, event=None):
+        self.remember_property_values()
+        self.selected_labels = [self.label_list.get(i) for i in self.label_list.curselection()]
+        self.build_property_entries(self.props_frame, self.node_properties(self.ontology()), self.prop_values, "node")
+
+    def build_property_entries(self, frame, properties, values, owner="node"):
+        self.entries_owner = owner
+        for child in frame.winfo_children():
+            child.destroy()
+        self.entries = {}
+        for row, prop in enumerate(properties):
+            hint = prop.describe()
+            if hint == "str":
+                hint = ""
+            label_text = prop.name + ("*" if prop.required else "") + (f" ({hint})" if hint else "")
+            ttk.Label(frame, text=label_text).grid(row=row, column=0, sticky="w", pady=2)
+            variable = tk.StringVar(value=values.get(prop.name, ""))
+            if prop.choices:
+                ttk.Combobox(frame, textvariable=variable, values=list(prop.choices), width=38).grid(row=row, column=1, sticky="w", pady=2)
+            else:
+                ttk.Entry(frame, textvariable=variable, width=40).grid(row=row, column=1, sticky="w", pady=2)
+            self.entries[prop.name] = (variable, prop)
+
+    def remember_property_values(self):
+        for name, (variable, prop) in self.entries.items():
+            if variable.get():
+                self.prop_values[name] = variable.get()
+
+    def collect_properties(self):
+        props = {}
+        for name, (variable, prop) in self.entries.items():
+            value = variable.get().strip()
+            if not value:
+                if prop.required:
+                    raise ValueError(f"'{name}' is required")
+                continue
+            try:
+                props[name] = parse_value(value, prop)
+            except ValueError as error:
+                raise ValueError(f"'{name}': {error}") from None
+        return props
+
+    def add_node(self):
+        self.selected_labels = [self.label_list.get(i) for i in self.label_list.curselection()]
+        if not self.selected_labels:
+            self.status.set("Select at least one label")
+            return
+        try:
+            props = self.collect_properties()
+        except ValueError as error:
+            self.status.set(f"Node not added: {error}")
+            return
+        identifier = f"n{self.next_id}"
+        self.next_id += 1
+        self.nodes.append({"id": identifier, "labels": tuple(self.selected_labels), "props": props})
+        self.refresh_tree()
+        self.status.set(f"Added {identifier}")
+        self.prop_values = {}
+        self.entries = {}
+        self.on_labels_change()
+
+    def save_node(self):
+        node = self.editing[1]
+        self.selected_labels = [self.label_list.get(i) for i in self.label_list.curselection()]
+        if not self.selected_labels:
+            self.status.set("Select at least one label")
+            return
+        try:
+            props = self.collect_properties()
+        except ValueError as error:
+            self.status.set(f"Changes not saved: {error}")
+            return
+        node["labels"] = tuple(self.selected_labels)
+        node["props"] = props
+        self.editing = None
+        self.refresh_tree()
+        self.status.set(f"Saved changes to {self.node_title(node)}")
+        self.prop_values = {}
+        self.entries = {}
+        self.build_form()
+
+    def build_relationship_form(self, ontology):
+        self.relationships_available = list(ontology.relationship_types)
+        choices = [rel_line(rt) for rt in self.relationships_available]
+        ttk.Label(self.form, text="Relationship type").grid(row=0, column=0, sticky="w", pady=2)
+        self.rel_combo = ttk.Combobox(self.form, state="readonly", values=choices, textvariable=self.rel_choice, width=40)
+        if self.rel_index is not None and self.rel_index < len(choices):
+            self.rel_combo.current(self.rel_index)
+        else:
+            self.rel_choice.set("")
+        self.rel_combo.grid(row=0, column=1, sticky="w", pady=2)
+        self.rel_combo.bind("<<ComboboxSelected>>", self.on_rel_change)
+        self.endpoint_frame = ttk.Frame(self.form)
+        self.endpoint_frame.grid(row=1, column=0, columnspan=2, sticky="w", padx=16)
+        self.rel_props_frame = ttk.Frame(self.form)
+        self.rel_props_frame.grid(row=2, column=0, columnspan=2, sticky="w", padx=16)
+        if self.is_editing("relationship"):
+            ttk.Button(self.form, text="Save changes", command=self.save_relationship).grid(row=3, column=0, sticky="w", pady=4)
+        else:
+            ttk.Button(self.form, text="Add relationship", command=self.add_relationship).grid(row=3, column=0, sticky="w", pady=4)
+        self.rel_entries = {}
+        self.entries = {}
+        self.entries_owner = "relationship"
+        self.on_rel_change()
+
+    def current_relationship(self):
+        index = self.rel_combo.current()
+        if index < 0:
+            return None
+        return self.relationships_available[index]
+
+    def on_rel_change(self, event=None):
+        for child in self.endpoint_frame.winfo_children():
+            child.destroy()
+        for child in self.rel_props_frame.winfo_children():
+            child.destroy()
+        self.rel_entries = {}
+        rel_type = self.current_relationship()
+        if rel_type is None:
+            return
+        self.rel_index = self.rel_combo.current()
+        for column, (title, label, variable) in enumerate(
+            (
+                ("From", rel_type.source, self.from_choice),
+                ("To", rel_type.target, self.to_choice),
+            )
+        ):
+            matching = [self.node_title(node) for node in self.nodes if label in node["labels"]]
+            ttk.Label(self.endpoint_frame, text=f"{title} ({label})").grid(row=0, column=column * 2, padx=(0, 4))
+            combo = ttk.Combobox(
+                self.endpoint_frame,
+                state="readonly" if matching else "disabled",
+                values=matching,
+                textvariable=variable,
+                width=36,
+            )
+            combo.grid(row=1, column=column * 2 + 1, padx=(0, 16), pady=2)
+            if variable.get() not in matching:
+                variable.set("")
+        if rel_type.properties:
+            ttk.Label(self.rel_props_frame, text="Properties").pack(anchor="w")
+            self.build_property_entries(self.rel_props_frame, rel_type.properties, self.rel_prop_values, "relationship")
+
+    def node_title(self, node):
+        ontology = self.ontology()
+        for label in node["labels"]:
+            try:
+                node_type = ontology.node_type(label)
+            except KeyError:
+                continue
+            for prop in node_type.properties:
+                if prop.required and node["props"].get(prop.name):
+                    return f"{node['id']}: {format_value(node['props'][prop.name])} ({label})"
+        labels = "/".join(node["labels"])
+        return f"{node['id']}: {labels}"
+
+    def read_relationship_fields(self):
+        rel_type = self.current_relationship()
+        if rel_type is None:
+            raise ValueError("Select a relationship type")
+        from_id = self.selected_node_id(self.from_choice)
+        to_id = self.selected_node_id(self.to_choice)
+        if from_id is None or to_id is None:
+            raise ValueError(
+                f"Select a '{rel_type.source}' node for From and a '{rel_type.target}' node for To"
+            )
+        props = self.collect_properties()
+        return from_id, rel_type.name, to_id, props
+
+    def add_relationship(self):
+        try:
+            from_id, rel_name, to_id, props = self.read_relationship_fields()
+        except ValueError as error:
+            self.status.set(f"Relationship not added: {error}")
+            return
+        self.relationships.append({"source": from_id, "type": rel_name, "target": to_id, "props": props})
+        self.refresh_tree()
+        self.status.set(f"Added {from_id} -[{rel_name}]-> {to_id}")
+
+    def save_relationship(self):
+        rel = self.editing[1]
+        try:
+            from_id, rel_name, to_id, props = self.read_relationship_fields()
+        except ValueError as error:
+            self.status.set(f"Changes not saved: {error}")
+            return
+        rel.update({"source": from_id, "type": rel_name, "target": to_id, "props": props})
+        self.editing = None
+        self.refresh_tree()
+        self.status.set(f"Saved changes to {self.describe_relationship(rel)}")
+        self.entries = {}
+        self.rel_prop_values = {}
+        self.from_choice.set("")
+        self.to_choice.set("")
+        self.build_form()
+
+    def selected_node_id(self, variable):
+        value = variable.get()
+        return value.split(":", 1)[0] if value else None
+
+    def node_by_id(self, identifier):
+        for node in self.nodes:
+            if node["id"] == identifier:
+                return node
+        return None
+
+    def on_item_select(self, event=None):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        kind, _, ref = selection[-1].partition(":")
+        if kind == "node":
+            node = self.node_by_id(ref)
+            if node is None:
+                return
+            self.editing = ("node", node)
+            self.kind.set("node")
+            self.entries = {}
+            self.selected_labels = list(node["labels"])
+            self.prop_values = {name: format_value(value) for name, value in node["props"].items()}
+            self.build_form()
+        else:
+            index = int(ref)
+            if index >= len(self.relationships):
+                return
+            rel = self.relationships[index]
+            self.editing = ("relationship", rel)
+            self.kind.set("relationship")
+            self.entries = {}
+            self.rel_prop_values = {name: format_value(value) for name, value in rel["props"].items()}
+            self.from_choice.set(self.node_title(self.node_by_id(rel["source"])))
+            self.to_choice.set(self.node_title(self.node_by_id(rel["target"])))
+            self.rel_index = self.relationship_index(rel)
+            if self.rel_index is None:
+                self.cancel_editing()
+                self.status.set(f"{self.describe_relationship(rel)} is not allowed by the current ontology, so it cannot be edited")
+                return
+            self.build_form()
+
+    def relationship_index(self, rel):
+        source = self.node_by_id(rel["source"])
+        target = self.node_by_id(rel["target"])
+        for index, rt in enumerate(self.ontology().relationship_types):
+            if rt.name == rel["type"] and rt.source in source["labels"] and rt.target in target["labels"]:
+                return index
+        return None
+
+    def refresh_tree(self):
+        self.tree.delete(*self.tree.get_children())
+        for node in self.nodes:
+            self.tree.insert("", "end", iid=f"node:{node['id']}", values=("Node", self.node_title(node)))
+        for index, rel in enumerate(self.relationships):
+            if self.node_by_id(rel["source"]) is None or self.node_by_id(rel["target"]) is None:
+                continue
+            self.tree.insert("", "end", iid=f"rel:{index}", values=("Relationship", self.describe_relationship(rel)))
+
+    def delete_selected(self):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        removed_nodes = set()
+        removed_rels = set()
+        for item in selection:
+            kind, _, ref = item.partition(":")
+            if kind == "node":
+                removed_nodes.add(ref)
+            else:
+                removed_rels.add(int(ref))
+        self.nodes = [n for n in self.nodes if n["id"] not in removed_nodes]
+        self.relationships = [r for i, r in enumerate(self.relationships) if i not in removed_rels and r["source"] not in removed_nodes and r["target"] not in removed_nodes]
+        self.refresh_tree()
+        self.status.set(f"Deleted {len(selection)} item(s)")
+        if self.editing is not None and self.editing[1] not in (self.nodes if self.editing[0] == "node" else self.relationships):
+            self.cancel_editing()
+        if self.kind.get() == "relationship" and hasattr(self, "rel_combo"):
+            self.on_rel_change()
+
+    def validate_data(self):
+        ontology = self.ontology()
+        labels = [nt.name for nt in ontology.node_types]
+        for node in self.nodes:
+            for label in node["labels"]:
+                if label not in labels:
+                    raise ValueError(f"{self.node_title(node)}: label '{label}' is not in the ontology")
+                for prop in ontology.node_type(label).properties:
+                    if prop.required and not node["props"].get(prop.name):
+                        raise ValueError(f"{self.node_title(node)}: '{prop.name}' is required")
+                check_type(self.node_title(node), prop, node["props"].get(prop.name))
+        for rel in self.relationships:
+            source = self.node_by_id(rel["source"])
+            target = self.node_by_id(rel["target"])
+            allowed = [
+                rt for rt in ontology.relationship_types
+                if rt.name == rel["type"] and rt.source in source["labels"] and rt.target in target["labels"]
+            ]
+            if not allowed:
+                raise ValueError(f"{self.describe_relationship(rel)} is not allowed by the ontology")
+            for prop in allowed[0].properties:
+                if prop.required and not rel["props"].get(prop.name):
+                    raise ValueError(f"{self.describe_relationship(rel)}: '{prop.name}' is required")
+                check_type(self.describe_relationship(rel), prop, rel["props"].get(prop.name))
+
+    def describe_relationship(self, rel):
+        source = self.node_by_id(rel["source"])
+        target = self.node_by_id(rel["target"])
+        text = f"{self.node_title(source)} -[{rel['type']}]-> {self.node_title(target)}"
+        if rel["props"]:
+            text += " {" + ", ".join(f"{name}={format_value(value)}" for name, value in rel["props"].items()) + "}"
+        return text
+
+    def save_to_database(self):
+        try:
+            self.validate_data()
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            save_graph(DATABASE_FILE, self.nodes, self.relationships, self.ontology())
+        except (ValueError, sqlite3.Error, OSError) as error:
+            self.status.set(f"Not saved: {error}")
+            return
+        self.saved_data = copy.deepcopy((self.nodes, self.relationships))
+        self.status.set(f"Saved {len(self.nodes)} nodes and {len(self.relationships)} relationships to {DATABASE_FILE.name}")
+
+    def load_from_database(self):
+        if not DATABASE_FILE.exists():
+            self.status.set(f"{DATABASE_FILE.name} does not exist yet")
+            return
+        if (self.nodes or self.relationships) and not messagebox.askyesno(
+            "Load from database", "Replace the data listed in this tab with the database content?"
+        ):
+            return
+        try:
+            self.nodes, self.relationships = load_graph(DATABASE_FILE, self.ontology())
+        except (ValueError, sqlite3.Error, OSError) as error:
+            self.status.set(f"Not loaded: {error}")
+            return
+        self.next_id = max((int(node["id"][1:]) for node in self.nodes), default=0) + 1
+        self.saved_data = copy.deepcopy((self.nodes, self.relationships))
+        self.refresh_tree()
+        self.status.set(f"Loaded {len(self.nodes)} nodes and {len(self.relationships)} relationships from {DATABASE_FILE.name}")
+        self.cancel_editing()
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Ontology editor")
+        self.geometry("1000x680")
+        self.ontology = Ontology(NODE_TYPES, RELATIONSHIP_TYPES)
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True)
+        self.editor_tab = EditorTab(self.notebook, self)
+        self.data_tab = DataTab(self.notebook, self)
+        self.notebook.add(self.editor_tab, text="Ontology")
+        self.notebook.add(self.data_tab, text="Data")
+        self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_change)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def on_tab_change(self, event=None):
+        if self.notebook.select() == str(self.data_tab):
+            self.data_tab.build_form()
+
+    def on_close(self):
+        unsaved = []
+        if self.editor_tab.has_unsaved_changes():
+            unsaved.append("the Ontology tab (not saved to ontology.json)")
+        if self.data_tab.has_unsaved_changes():
+            unsaved.append("the Data tab (not saved to the database)")
+        if unsaved and not messagebox.askyesno(
+            "Unsaved changes",
+            "Unsaved changes in " + " and ".join(unsaved) + ".\nClose anyway and lose them?",
+        ):
+            return
+        self.destroy()
+
+
+def main():
+    App().mainloop()
+
+
+if __name__ == "__main__":
+    main()

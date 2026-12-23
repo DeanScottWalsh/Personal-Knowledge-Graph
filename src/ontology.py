@@ -1,0 +1,241 @@
+from dataclasses import dataclass, field
+from datetime import date
+
+PROPERTY_TYPES = ("str", "int", "float", "date", "list")
+
+
+def range_error(value, low, high):
+    """Return a message when a number is outside the range, or None when it fits."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    if (low is not None and value < low) or (high is not None and value > high):
+        lower = format(low, "g") if low is not None else "any"
+        upper = format(high, "g") if high is not None else "any"
+        return f"must be between {lower} and {upper}"
+    return None
+
+
+def choice_error(value, choices):
+    """Return a message when a value is not one of the allowed choices, or None when it is."""
+    if not choices or value in choices:
+        return None
+    return f"must be one of {', '.join(choices)}, found '{value}'"
+
+
+def convert_value(text, prop_type, low=None, high=None):
+    """Turn the text typed in a form field into a value of the given type."""
+    text = text.strip()
+    if prop_type == "int":
+        try:
+            number = int(text)
+        except ValueError:
+            raise ValueError(f"'{text}' is not a whole number") from None
+    elif prop_type == "float":
+        try:
+            number = float(text)
+        except ValueError:
+            raise ValueError(f"'{text}' is not a number") from None
+    else:
+        number = None
+    if number is not None:
+        problem = range_error(number, low, high)
+        if problem:
+            raise ValueError(f"'{text}' {problem}")
+        return number
+    if prop_type == "date":
+        try:
+            return date.fromisoformat(text).isoformat()
+        except ValueError:
+            raise ValueError(f"'{text}' is not a date; use YYYY-MM-DD") from None
+    return text
+
+
+def value_matches(value, prop_type):
+    """Return True when an existing value can be stored as the given type."""
+    if prop_type == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if prop_type == "float":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if prop_type == "date":
+        if not isinstance(value, str):
+            return False
+        try:
+            convert_value(value, "date")
+            return True
+        except (ValueError, TypeError):
+            return False
+    if prop_type == "list":
+        return isinstance(value, list)
+    return True
+
+
+@dataclass(frozen=True)
+class PropertyDef:
+    name: str
+    type: str = "str"
+    required: bool = False
+    low: float | None = None
+    high: float | None = None
+    unit: str = ""
+    choices: tuple[str, ...] = ()
+
+    def describe(self):
+        """Return the type as shown after the property name, for example 'float, 0..100 %'."""
+        parts = [self.type]
+        if self.choices:
+            parts[0] = "one of " + ", ".join(self.choices)
+        if self.low is not None or self.high is not None:
+            low_text = format(self.low, "g") if self.low is not None else "any"
+            high_text = format(self.high, "g") if self.high is not None else "any"
+            parts.append(f"{low_text}..{high_text}")
+        if self.unit:
+            parts[-1] += " " + self.unit
+        return ", ".join(parts)
+
+
+@dataclass(frozen=True)
+class NodeType:
+    name: str
+    properties: tuple[PropertyDef, ...] = ()
+
+
+@dataclass(frozen=True)
+class RelationshipType:
+    name: str
+    source: str
+    target: str
+    properties: tuple[PropertyDef, ...] = ()
+
+
+NODE_TYPES: tuple[NodeType, ...] = (
+    NodeType("Project", (PropertyDef("name", required=True),)),
+    NodeType("Question", (PropertyDef("is", required=True),)),
+    NodeType("Activity", (PropertyDef("name", required=True),)),
+    NodeType("Topic", (
+        PropertyDef("name", required=True),
+        PropertyDef("description"),
+        PropertyDef("keywords", "list"),
+        PropertyDef("status"),
+    )),
+    NodeType("Person", (PropertyDef("name", required=True),)),
+    NodeType("Goal", (PropertyDef("is", required=True),)),
+    NodeType("Idea", (PropertyDef("is", required=True),)),
+    NodeType("Resource", (
+        PropertyDef("name", required=True),
+        PropertyDef("url"),
+        PropertyDef("type"),
+        PropertyDef("description"),
+        PropertyDef("keywords", "list"),
+    )),
+    NodeType("Genre", (PropertyDef("name", required=True),)),
+)
+
+RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
+    RelationshipType(name, source, target)
+    for name, source, target in (
+        ("ABOUT", "Question", "Project"),
+        ("ABOUT", "Question", "Topic"),
+        ("ABOUT", "Question", "Activity"),
+        ("ABOUT", "Topic", "Question"),
+        ("ABOUT", "Topic", "Idea"),
+        ("ABOUT", "Idea", "Question"),
+        ("ABOUT", "Resource", "Topic"),
+        ("ABOUT", "Resource", "Project"),
+        ("ANSWERS", "Resource", "Question"),
+        ("USES", "Resource", "Question"),
+        ("PART_OF", "Project", "Activity"),
+        ("HAS", "Project", "Topic"),
+        ("HAS", "Person", "Goal"),
+        ("HAS", "Activity", "Goal"),
+        ("HAS", "Goal", "Activity"),
+        ("RELATED_TO", "Topic", "Topic"),
+        ("RELATED_TO", "Activity", "Activity"),
+        ("RELEVANT_TO", "Topic", "Activity"),
+        ("INTERESTED_IN", "Person", "Topic"),
+        ("INTERESTED_IN", "Person", "Genre"),
+        ("ENJOYS", "Person", "Activity"),
+        ("SUPPORTS", "Activity", "Goal"),
+        ("SUPPORTS", "Goal", "Activity"),
+        ("SUPPORTS", "Activity", "Idea"),
+        ("SUPPORTS", "Resource", "Idea"),
+        ("SUPPORTS", "Resource", "Goal"),
+        ("BELONGS_TO", "Resource", "Genre"),
+    )
+)
+
+
+@dataclass
+class Ontology:
+    node_types: tuple[NodeType, ...] = field(default_factory=lambda: NODE_TYPES)
+    relationship_types: tuple[RelationshipType, ...] = field(
+        default_factory=lambda: RELATIONSHIP_TYPES
+    )
+
+    def validate(self) -> None:
+        names = [nt.name for nt in self.node_types]
+        duplicates = {n for n in names if names.count(n) > 1}
+        if duplicates:
+            raise ValueError(f"duplicate node types: {sorted(duplicates)}")
+        for owner in self.node_types + self.relationship_types:
+            for prop in owner.properties:
+                if prop.type not in PROPERTY_TYPES:
+                    raise ValueError(f"unknown type '{prop.type}' for property '{prop.name}'")
+                if (prop.low is not None or prop.high is not None) and prop.type not in ("int", "float"):
+                    raise ValueError(f"a range is only allowed on an int or float property: '{prop.name}'")
+                if prop.low is not None and prop.high is not None and prop.low > prop.high:
+                    raise ValueError(f"the range of '{prop.name}' starts after it ends")
+                if prop.unit and prop.low is None and prop.high is None:
+                    raise ValueError(f"'{prop.name}': a unit is written after a range, for example (0..100)[%]")
+                if prop.choices:
+                    if prop.type != "str":
+                        raise ValueError(f"a choice list is only allowed on a text property: '{prop.name}'")
+                    repeats = {c for c in prop.choices if prop.choices.count(c) > 1}
+                    if repeats:
+                        raise ValueError(f"'{prop.name}' lists the same choice twice: {', '.join(sorted(repeats))}")
+        for rt in self.relationship_types:
+            for endpoint in (rt.source, rt.target):
+                if endpoint not in names:
+                    raise ValueError(
+                        f"relationship {rt.name} references unknown node type {endpoint}"
+                    )
+
+    def node_type(self, name: str) -> NodeType:
+        for nt in self.node_types:
+            if nt.name == name:
+                return nt
+        raise KeyError(name)
+
+    def relationships_from(self, node: str) -> list[RelationshipType]:
+        return [rt for rt in self.relationship_types if rt.source == node]
+
+    def relationships_to(self, node: str) -> list[RelationshipType]:
+        return [rt for rt in self.relationship_types if rt.target == node]
+
+    def summary(self) -> str:
+        lines = ["Node types:"]
+        for nt in self.node_types:
+            props = ", ".join(f"{p.name}{'*' if p.required else ''}" for p in nt.properties)
+            outgoing = len(self.relationships_from(nt.name))
+            incoming = len(self.relationships_to(nt.name))
+            lines.append(f"  {nt.name:12} [{props}]  in={incoming} out={outgoing}")
+        lines.append("Relationship types:")
+        for rt in self.relationship_types:
+            lines.append(f"  ({rt.source}) -[{rt.name}]-> ({rt.target})")
+        lines.append(f"{len(self.node_types)} node types, {len(self.relationship_types)} relationships")
+        lines.append("* = required")
+        return "\n".join(lines)
+
+
+def build_ontology() -> Ontology:
+    ontology = Ontology()
+    ontology.validate()
+    return ontology
+
+
+def main() -> None:
+    ontology = build_ontology()
+    print(ontology.summary())
+
+
+if __name__ == "__main__":
+    main()
