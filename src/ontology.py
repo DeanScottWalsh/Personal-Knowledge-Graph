@@ -126,6 +126,7 @@ NODE_TYPES: tuple[NodeType, ...] = (
         PropertyDef("type"),
         PropertyDef("description"),
         PropertyDef("keywords", "list"),
+        PropertyDef("lastVisited", "date"),
     )),
     NodeType("Genre", (PropertyDef("name", required=True),)),
 )

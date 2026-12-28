@@ -13,6 +13,7 @@ The schema is a generic property-graph layout, so the ontology can change withou
 | `node_property` | One row per property of a node. | `node_id`, `name`, `value`, `value_num`, `value_date` |
 | `relationship` | One row per relationship, from a source node to a target node. | `id`, `source_id`, `type`, `target_id` |
 | `relationship_property` | One row per property of a relationship. | `relationship_id`, `name`, `value`, `value_num`, `value_date` |
+| `search_index` | An SQLite FTS5 full-text index over node properties, rebuilt every time the data is saved. | `node_id`, `title`, `text` |
 
 Rules that hold in every table:
 
@@ -62,6 +63,7 @@ Because the type lives in the ontology and not in the database, the two can disa
 - **Load from database** replaces the data in the Data tab with the content of `graph.db`.
 - Saving is refused if the data does not fit the current ontology: a node has a label the ontology does not define, a required property is empty, a value does not fit its type, or a relationship joins two labels the ontology does not allow.
 - After loading, the node numbers in the tab (`n1`, `n2`) are the `node.id` values in the database.
+- Each save also rebuilds `search_index`, a full-text (FTS5) index of every node's properties: `title` holds the `name` or `is` value and `text` holds the rest. `storage.search(path, query)` returns matching node ids, word by word (for example `x.com/12345`).
 
 ## Editing existing data
 

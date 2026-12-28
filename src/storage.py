@@ -44,6 +44,8 @@ CREATE INDEX IF NOT EXISTS relationship_source ON relationship (source_id, type)
 CREATE INDEX IF NOT EXISTS relationship_target ON relationship (target_id, type);
 """
 
+SEARCH_INDEX = "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(node_id UNINDEXED, title, text)"
+
 TABLES = ("relationship_property", "relationship", "node_property", "node_label", "node")
 # Columns added after the first version of the schema, added to existing files on open.
 ADDED_COLUMNS = {"value_num": "REAL", "value_date": "TEXT"}
@@ -62,6 +64,10 @@ def connect(path):
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     connection.execute("CREATE INDEX IF NOT EXISTS node_property_num ON node_property (name, value_num)")
     connection.execute("CREATE INDEX IF NOT EXISTS node_property_date ON node_property (name, value_date)")
+    try:
+        connection.execute(SEARCH_INDEX)
+    except sqlite3.OperationalError:
+        pass
     connection.commit()
     return connection
 
@@ -123,6 +129,28 @@ def decode(text, prop_type, number=None):
     return text
 
 
+def update_search_index(connection, nodes, ontology, row_ids):
+    """Rebuild the FTS search index from the given nodes; silently skips when FTS5 is missing."""
+    try:
+        connection.execute("DELETE FROM search_index")
+    except sqlite3.OperationalError:
+        return
+    rows = []
+    for node in nodes:
+        title = ""
+        text_parts = []
+        for name, value in node["props"].items():
+            text = encode(value, property_type(ontology, node["labels"], name))
+            if name in ("name", "is") and not title:
+                title = text
+            else:
+                text_parts.append(text)
+        rows.append((row_ids[node["id"]], title, " ".join(text_parts)))
+    connection.executemany(
+        "INSERT INTO search_index (node_id, title, text) VALUES (?, ?, ?)", rows
+    )
+
+
 def save_graph(path, nodes, relationships, ontology):
     """Replace everything in the database file with the given nodes and relationships."""
     connection = connect(path)
@@ -132,40 +160,72 @@ def save_graph(path, nodes, relationships, ontology):
                 connection.execute(f"DELETE FROM {table}")
             row_ids = {}
             node_labels = {}
-            for node in nodes:
-                cursor = connection.execute("INSERT INTO node DEFAULT VALUES")
-                row_id = cursor.lastrowid
-                row_ids[node["id"]] = row_id
+            label_rows = []
+            prop_rows = []
+            for position, node in enumerate(nodes, start=1):
+                row_ids[node["id"]] = position
                 node_labels[node["id"]] = node["labels"]
                 for label in node["labels"]:
-                    connection.execute(
-                        "INSERT INTO node_label (node_id, label) VALUES (?, ?)", (row_id, label)
-                    )
+                    label_rows.append((position, label))
                 for name, value in node["props"].items():
                     prop_type = property_type(ontology, node["labels"], name)
                     number, dated = typed_columns(value, prop_type)
-                    connection.execute(
-                        "INSERT INTO node_property (node_id, name, value, value_num, value_date) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (row_id, name, encode(value, prop_type), number, dated),
-                    )
+                    prop_rows.append((position, name, encode(value, prop_type), number, dated))
+            connection.executemany(
+                "INSERT INTO node (id) VALUES (?)", ((i,) for i in range(1, len(nodes) + 1))
+            )
+            connection.executemany(
+                "INSERT INTO node_label (node_id, label) VALUES (?, ?)", label_rows
+            )
+            connection.executemany(
+                "INSERT INTO node_property (node_id, name, value, value_num, value_date) "
+                "VALUES (?, ?, ?, ?, ?)",
+                prop_rows,
+            )
+            rel_rows = []
+            rel_prop_rows = []
+            rel_id = 0
             for rel in relationships:
                 if rel["source"] not in row_ids or rel["target"] not in row_ids:
                     continue
-                cursor = connection.execute(
-                    "INSERT INTO relationship (source_id, type, target_id) VALUES (?, ?, ?)",
-                    (row_ids[rel["source"]], rel["type"], row_ids[rel["target"]]),
-                )
-                rel_id = cursor.lastrowid
+                rel_id += 1
+                rel_rows.append((rel_id, row_ids[rel["source"]], rel["type"], row_ids[rel["target"]]))
                 source_labels = node_labels[rel["source"]]
                 for name, value in rel["props"].items():
                     prop_type = relationship_property_type(ontology, rel["type"], source_labels, name)
                     number, dated = typed_columns(value, prop_type)
-                    connection.execute(
-                        "INSERT INTO relationship_property "
-                        "(relationship_id, name, value, value_num, value_date) VALUES (?, ?, ?, ?, ?)",
-                        (rel_id, name, encode(value, prop_type), number, dated),
-                    )
+                    rel_prop_rows.append((rel_id, name, encode(value, prop_type), number, dated))
+            connection.executemany(
+                "INSERT INTO relationship (id, source_id, type, target_id) VALUES (?, ?, ?, ?)",
+                rel_rows,
+            )
+            connection.executemany(
+                "INSERT INTO relationship_property "
+                "(relationship_id, name, value, value_num, value_date) VALUES (?, ?, ?, ?, ?)",
+                rel_prop_rows,
+            )
+            update_search_index(connection, nodes, ontology, row_ids)
+    finally:
+        connection.close()
+
+
+def search(path, query, limit=50):
+    """Return node ids matching the query in the FTS search index."""
+    words = [word.replace('"', '""') for word in query.split()]
+    if not words:
+        return []
+    match = " ".join(f'"{word}"' for word in words)
+    connection = connect(path)
+    try:
+        return [
+            f"n{row[0]}"
+            for row in connection.execute(
+                "SELECT node_id FROM search_index WHERE search_index MATCH ? ORDER BY rank LIMIT ?",
+                (match, limit),
+            )
+        ]
+    except sqlite3.OperationalError as error:
+        raise ValueError(f"search is unavailable: {error}") from None
     finally:
         connection.close()
 

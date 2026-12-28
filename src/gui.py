@@ -1,8 +1,11 @@
 import copy
+import csv
 import json
+import re
 import sqlite3
 import unicodedata
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -252,6 +255,60 @@ def format_value(value):
     return str(value)
 
 
+def parse_visit_date(text):
+    """Return the YYYY-MM-DD date in a browsing history date cell."""
+    text = text.strip()
+    if text:
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            pass
+        for fmt in (
+            "%d/%m/%Y %H:%M:%S",
+            "%m/%d/%Y %H:%M:%S",
+            "%Y/%m/%d %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d",
+        ):
+            try:
+                return datetime.strptime(text, fmt).date().isoformat()
+            except ValueError:
+                pass
+        match = re.search(r"\d{4}-\d{2}-\d{2}", text)
+        if match:
+            return match.group(0)
+    raise ValueError(f"unrecognised date '{text}'")
+
+
+def parse_history_csv(path):
+    """Return {url: last visit date} from an Edge history CSV with DateTime and NavigatedToUrl columns."""
+    with open(path, newline="", encoding="utf-8-sig") as file:
+        rows = csv.reader(file)
+        try:
+            header = [cell.strip().lower() for cell in next(rows)]
+        except StopIteration:
+            raise ValueError("the file is empty") from None
+        date_index = next((i for i, name in enumerate(header) if "date" in name or "time" in name), None)
+        url_index = next((i for i, name in enumerate(header) if "url" in name), None)
+        if date_index is None or url_index is None:
+            raise ValueError("expected columns DateTime and NavigatedToUrl")
+        visits = {}
+        for number, row in enumerate(rows, start=2):
+            url = row[url_index].strip() if url_index < len(row) else ""
+            if not url:
+                continue
+            date_text = row[date_index] if date_index < len(row) else ""
+            try:
+                date = parse_visit_date(date_text)
+            except ValueError as error:
+                raise ValueError(f"line {number}: {error}") from None
+            if url not in visits or date > visits[url]:
+                visits[url] = date
+    if not visits:
+        raise ValueError("no rows with a URL were found")
+    return visits
+
+
 class EditorTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -384,7 +441,8 @@ class DataTab(ttk.Frame):
         buttons = ttk.Frame(self)
         buttons.pack(fill="x", padx=8, pady=4)
         ttk.Button(buttons, text="Delete selected", command=self.delete_selected).pack(side="left")
-        ttk.Button(buttons, text="Load from database", command=self.load_from_database).pack(side="left", padx=16)
+        ttk.Button(buttons, text="Import", command=self.open_import).pack(side="left", padx=16)
+        ttk.Button(buttons, text="Load from database", command=self.load_from_database).pack(side="left")
         ttk.Button(buttons, text="Save to database", command=self.save_to_database).pack(side="left")
         ttk.Label(self, textvariable=self.status, anchor="w").pack(fill="x", padx=8, pady=4)
 
@@ -966,6 +1024,62 @@ class DataTab(ttk.Frame):
         if rel["props"]:
             text += " {" + ", ".join(f"{name}={format_value(value)}" for name, value in rel["props"].items()) + "}"
         return text
+
+    def open_import(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Import")
+        ttk.Label(dialog, text="Source").grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        source = tk.StringVar(value="Edge browsing history (CSV)")
+        ttk.Combobox(
+            dialog, state="readonly", values=["Edge browsing history (CSV)"], textvariable=source, width=32
+        ).grid(row=0, column=1, padx=8, pady=4)
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=1, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+        ttk.Button(buttons, text="Import", command=lambda: self.run_import(dialog, source.get())).pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="left", padx=4)
+
+    def run_import(self, dialog, source):
+        dialog.destroy()
+        if source != "Edge browsing history (CSV)":
+            return
+        path = filedialog.askopenfilename(filetypes=[("CSV", "*.csv"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            self.import_history(path)
+        except (OSError, ValueError, csv.Error) as error:
+            messagebox.showerror("Import", f"Could not import {Path(path).name}: {error}")
+
+    def import_history(self, path):
+        visits = parse_history_csv(path)
+        existing = {
+            str(node["props"]["url"]): node
+            for node in self.nodes
+            if node["props"].get("url")
+        }
+        new = updated = 0
+        for url, date in visits.items():
+            node = existing.get(url)
+            if node is None:
+                node = {
+                    "id": f"n{self.next_id}",
+                    "labels": ("Resource",),
+                    "props": {"name": url, "type": "webpage", "url": url, "lastVisited": date},
+                }
+                self.next_id += 1
+                self.nodes.append(node)
+                existing[url] = node
+                new += 1
+            else:
+                current = node["props"].get("lastVisited")
+                if not current or date > current:
+                    node["props"]["lastVisited"] = date
+                    updated += 1
+        self.refresh_tree()
+        self.status.set(
+            f"Imported {len(visits)} URLs: {new} new resources, {updated} updated. "
+            "Use Save to database to keep them."
+        )
 
     def save_to_database(self):
         try:

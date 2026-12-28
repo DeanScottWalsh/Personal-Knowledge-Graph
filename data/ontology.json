@@ -263,6 +263,15 @@
           "high": null,
           "unit": "",
           "choices": []
+        },
+        {
+          "name": "lastVisited",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
         }
       ]
     },
