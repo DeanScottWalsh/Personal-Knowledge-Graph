@@ -421,16 +421,27 @@ class DataTab(ttk.Frame):
         ttk.Label(self, textvariable=self.mode, anchor="w", font=("Segoe UI", 10, "bold")).pack(fill="x", padx=8, pady=2)
         self.form = ttk.Frame(self)
         self.form.pack(fill="x", padx=8, pady=4)
-        self.suggestions_frame = ttk.LabelFrame(self, text="Suggested relationships to add with this node")
+        self.suggestions_slot = ttk.Frame(self)
+        self.suggestions_slot.pack(fill="x")
+        self.suggestions_frame = ttk.LabelFrame(self.suggestions_slot, text="Suggested relationships to add with this node")
         self.filter_label = None
         self.filter_labels = ["All"]
-        self.filter = ttk.Notebook(self)
+        self.filter_var = tk.StringVar(value="All")
+        self.filter = ttk.Frame(self)
+        self.filter_canvas = tk.Canvas(self.filter, height=30, highlightthickness=0)
+        self.filter_inner = ttk.Frame(self.filter_canvas)
+        self.filter_window = self.filter_canvas.create_window((0, 0), window=self.filter_inner, anchor="nw")
+        self.filter_scroll = ttk.Scrollbar(self.filter, orient="horizontal", command=self.filter_canvas.xview)
+        self.filter_canvas.configure(xscrollcommand=self.filter_scroll.set)
+        self.filter_inner.bind("<Configure>", lambda event: self.filter_canvas.configure(scrollregion=self.filter_canvas.bbox("all")))
+        self.filter_canvas.bind("<MouseWheel>", self.on_filter_wheel)
+        self.filter_canvas.pack(fill="x")
+        self.filter_scroll.pack(fill="x")
         self.filter.pack(fill="x", padx=8)
-        self.filter.bind("<<NotebookTabChanged>>", self.on_filter_change)
-        self.build_form()
-
         self.data_label = ttk.Label(self, text="Data (click a row to load it into the form for editing):")
         self.data_label.pack(anchor="w", padx=8)
+        self.build_form()
+
         table_frame = ttk.Frame(self)
         table_frame.pack(fill="both", expand=True, padx=8)
         self.tree = ttk.Treeview(table_frame, columns=("kind", "text"), show="headings")
@@ -636,7 +647,7 @@ class DataTab(ttk.Frame):
                 entries = self.make_property_entries(props_frame, rel_type.properties, values)
             self.suggestion_rows[rel_type] = {"enabled": enabled, "endpoint": endpoint, "entries": entries}
         ttk.Button(self.suggestions_frame, text="Add node with relationship(s)", command=lambda: self.add_node(True)).pack(anchor="w", padx=6, pady=4)
-        self.suggestions_frame.pack(fill="x", padx=8, pady=4, before=self.data_label)
+        self.suggestions_frame.pack(fill="x", padx=8, pady=4)
 
     def hide_suggestions(self):
         for child in self.suggestions_frame.winfo_children():
@@ -944,29 +955,30 @@ class DataTab(ttk.Frame):
 
     def update_filter_tabs(self):
         selected = self.filter_label
-        for tab in self.filter.tabs():
-            self.filter.forget(tab)
+        for child in self.filter_inner.winfo_children():
+            child.destroy()
         self.filter_labels = ["All"] + [nt.name for nt in self.ontology().node_types]
         for name in self.filter_labels:
-            if name == "All":
-                text = "Showing every node and relationship"
-            else:
-                text = f"Showing {name} nodes and every relationship they take part in"
-            frame = ttk.Frame(self.filter)
-            ttk.Label(frame, text=text).pack(anchor="w", padx=8, pady=2)
-            self.filter.add(frame, text=name)
-        if selected in self.filter_labels:
-            self.filter.select(self.filter_labels.index(selected))
-        else:
-            self.filter_label = None
-            self.filter.select(0)
+            ttk.Radiobutton(
+                self.filter_inner,
+                text=name,
+                value=name,
+                variable=self.filter_var,
+                command=self.on_filter_change,
+                style="Toolbutton",
+            ).pack(side="left", padx=1, pady=2)
+        if selected not in self.filter_labels:
+            selected = "All"
+        self.filter_var.set(selected)
+        self.filter_label = None if selected == "All" else selected
 
     def on_filter_change(self, event=None):
-        if not self.filter.tabs():
-            return
-        index = self.filter.index(self.filter.select())
-        self.filter_label = None if index <= 0 else self.filter_labels[index]
+        value = self.filter_var.get()
+        self.filter_label = None if value == "All" else value
         self.refresh_tree()
+
+    def on_filter_wheel(self, event):
+        self.filter_canvas.xview_scroll(-1 if event.delta > 0 else 1, "units")
 
     def refresh_tree(self):
         if not hasattr(self, "tree"):
