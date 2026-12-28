@@ -422,6 +422,11 @@ class DataTab(ttk.Frame):
         self.form = ttk.Frame(self)
         self.form.pack(fill="x", padx=8, pady=4)
         self.suggestions_frame = ttk.LabelFrame(self, text="Suggested relationships to add with this node")
+        self.filter_label = None
+        self.filter_labels = ["All"]
+        self.filter = ttk.Notebook(self)
+        self.filter.pack(fill="x", padx=8)
+        self.filter.bind("<<NotebookTabChanged>>", self.on_filter_change)
         self.build_form()
 
         self.data_label = ttk.Label(self, text="Data (click a row to load it into the form for editing):")
@@ -484,6 +489,7 @@ class DataTab(ttk.Frame):
             self.build_node_form(ontology)
         else:
             self.build_relationship_form(ontology)
+        self.update_filter_tabs()
         self.update_mode()
 
     def update_mode(self):
@@ -936,12 +942,47 @@ class DataTab(ttk.Frame):
                 return index
         return None
 
+    def update_filter_tabs(self):
+        selected = self.filter_label
+        for tab in self.filter.tabs():
+            self.filter.forget(tab)
+        self.filter_labels = ["All"] + [nt.name for nt in self.ontology().node_types]
+        for name in self.filter_labels:
+            if name == "All":
+                text = "Showing every node and relationship"
+            else:
+                text = f"Showing {name} nodes and every relationship they take part in"
+            frame = ttk.Frame(self.filter)
+            ttk.Label(frame, text=text).pack(anchor="w", padx=8, pady=2)
+            self.filter.add(frame, text=name)
+        if selected in self.filter_labels:
+            self.filter.select(self.filter_labels.index(selected))
+        else:
+            self.filter_label = None
+            self.filter.select(0)
+
+    def on_filter_change(self, event=None):
+        if not self.filter.tabs():
+            return
+        index = self.filter.index(self.filter.select())
+        self.filter_label = None if index <= 0 else self.filter_labels[index]
+        self.refresh_tree()
+
     def refresh_tree(self):
+        if not hasattr(self, "tree"):
+            return
         self.tree.delete(*self.tree.get_children())
+        selected = self.filter_label
         for node in self.nodes:
+            if selected is not None and selected not in node["labels"]:
+                continue
             self.tree.insert("", "end", iid=f"node:{node['id']}", values=("Node", self.node_title(node)))
         for index, rel in enumerate(self.relationships):
-            if self.node_by_id(rel["source"]) is None or self.node_by_id(rel["target"]) is None:
+            source = self.node_by_id(rel["source"])
+            target = self.node_by_id(rel["target"])
+            if source is None or target is None:
+                continue
+            if selected is not None and selected not in source["labels"] and selected not in target["labels"]:
                 continue
             self.tree.insert("", "end", iid=f"rel:{index}", values=("Relationship", self.describe_relationship(rel)))
 
