@@ -411,23 +411,34 @@ class DataTab(ttk.Frame):
         self.status = tk.StringVar()
         self.saved_data = ([], [])
 
-        top = ttk.Frame(self)
+        self.canvas = tk.Canvas(self, highlightthickness=0)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vsb.pack(side="right", fill="y")
+        self.content = ttk.Frame(self.canvas)
+        self.content_window = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
+        self.content.bind("<Configure>", lambda event: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(self.content_window, width=event.width))
+        self.canvas.bind_all("<MouseWheel>", self.on_page_wheel)
+
+        top = ttk.Frame(self.content)
         top.pack(fill="x", padx=8, pady=4)
         ttk.Label(top, text="Add:").pack(side="left")
         for text, value in (("Node", "node"), ("Relationship", "relationship")):
             ttk.Radiobutton(top, text=text, value=value, variable=self.kind, command=self.on_kind_change).pack(side="left", padx=8)
 
         self.mode = tk.StringVar()
-        ttk.Label(self, textvariable=self.mode, anchor="w", font=("Segoe UI", 10, "bold")).pack(fill="x", padx=8, pady=2)
-        self.form = ttk.Frame(self)
+        ttk.Label(self.content, textvariable=self.mode, anchor="w", font=("Segoe UI", 10, "bold")).pack(fill="x", padx=8, pady=2)
+        self.form = ttk.Frame(self.content)
         self.form.pack(fill="x", padx=8, pady=4)
-        self.suggestions_slot = ttk.Frame(self)
+        self.suggestions_slot = ttk.Frame(self.content)
         self.suggestions_slot.pack(fill="x")
         self.suggestions_frame = ttk.LabelFrame(self.suggestions_slot, text="Suggested relationships to add with this node")
         self.filter_label = None
         self.filter_labels = ["All"]
         self.filter_var = tk.StringVar(value="All")
-        self.filter = ttk.Frame(self)
+        self.filter = ttk.Frame(self.content)
         self.filter_canvas = tk.Canvas(self.filter, height=30, highlightthickness=0)
         self.filter_inner = ttk.Frame(self.filter_canvas)
         self.filter_window = self.filter_canvas.create_window((0, 0), window=self.filter_inner, anchor="nw")
@@ -438,29 +449,37 @@ class DataTab(ttk.Frame):
         self.filter_canvas.pack(fill="x")
         self.filter_scroll.pack(fill="x")
         self.filter.pack(fill="x", padx=8)
-        self.data_label = ttk.Label(self, text="Data (click a row to load it into the form for editing):")
+        self.data_label = ttk.Label(self.content, text="Data (click a row to load it into the form for editing):")
         self.data_label.pack(anchor="w", padx=8)
         self.build_form()
 
-        table_frame = ttk.Frame(self)
-        table_frame.pack(fill="both", expand=True, padx=8)
-        self.tree = ttk.Treeview(table_frame, columns=("kind", "text"), show="headings")
+        table_frame = ttk.Frame(self.content)
+        table_frame.pack(fill="x", padx=8)
+        self.tree = ttk.Treeview(table_frame, columns=("kind", "text"), show="headings", height=12)
         self.tree.heading("kind", text="Kind")
         self.tree.heading("text", text="Item")
         self.tree.column("kind", width=110)
         self.tree.column("text", width=640)
-        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.pack(side="left", fill="x", expand=True)
         scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
         scrollbar.pack(side="right", fill="y")
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_item_select)
-        buttons = ttk.Frame(self)
+        buttons = ttk.Frame(self.content)
         buttons.pack(fill="x", padx=8, pady=4)
         ttk.Button(buttons, text="Delete selected", command=self.delete_selected).pack(side="left")
         ttk.Button(buttons, text="Import", command=self.open_import).pack(side="left", padx=16)
         ttk.Button(buttons, text="Load from database", command=self.load_from_database).pack(side="left")
         ttk.Button(buttons, text="Save to database", command=self.save_to_database).pack(side="left")
-        ttk.Label(self, textvariable=self.status, anchor="w").pack(fill="x", padx=8, pady=4)
+        ttk.Label(self.content, textvariable=self.status, anchor="w").pack(fill="x", padx=8, pady=4)
+
+    def on_page_wheel(self, event):
+        name = str(event.widget)
+        if not (name == str(self.canvas) or name.startswith(str(self.content) + ".")):
+            return
+        if event.widget is self.tree:
+            return
+        self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
 
     def ontology(self):
         return self.app.ontology
