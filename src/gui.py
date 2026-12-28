@@ -474,10 +474,7 @@ class DataTab(ttk.Frame):
             ttk.Button(buttons, text="Save changes", command=self.save_node).pack(side="left")
             ttk.Button(buttons, text="Cancel", command=self.cancel_editing).pack(side="left", padx=4)
         else:
-            buttons = ttk.Frame(self.form)
-            buttons.grid(row=2, column=0, sticky="w", pady=4)
-            ttk.Button(buttons, text="Add node", command=self.add_node).pack(side="left")
-            ttk.Button(buttons, text="Add node with relationship(s)", command=lambda: self.add_node(True)).pack(side="left", padx=4)
+            ttk.Button(self.form, text="Add node", command=self.add_node).grid(row=2, column=0, sticky="w", pady=4)
         self.refresh_suggestions()
 
     def node_properties(self, ontology):
@@ -574,6 +571,7 @@ class DataTab(ttk.Frame):
                 props_frame.grid(row=2, column=1, sticky="w")
                 entries = self.make_property_entries(props_frame, rel_type.properties, values)
             self.suggestion_rows[rel_type] = {"enabled": enabled, "endpoint": endpoint, "entries": entries}
+        ttk.Button(self.suggestions_frame, text="Add node with relationship(s)", command=lambda: self.add_node(True)).pack(anchor="w", padx=6, pady=4)
         self.suggestions_frame.pack(fill="x", padx=8, pady=4, before=self.data_label)
 
     def hide_suggestions(self):
