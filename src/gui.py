@@ -345,6 +345,7 @@ class DataTab(ttk.Frame):
         self.rel_prop_values = {}
         self.entries = {}
         self.entries_owner = None
+        self.suggestion_rows = {}
         self.editing = None
         self.kind = tk.StringVar(value="node")
         self.rel_choice = tk.StringVar()
@@ -363,9 +364,11 @@ class DataTab(ttk.Frame):
         ttk.Label(self, textvariable=self.mode, anchor="w", font=("Segoe UI", 10, "bold")).pack(fill="x", padx=8, pady=2)
         self.form = ttk.Frame(self)
         self.form.pack(fill="x", padx=8, pady=4)
+        self.suggestions_frame = ttk.LabelFrame(self, text="Suggested relationships to add with this node")
         self.build_form()
 
-        ttk.Label(self, text="Data (click a row to load it into the form for editing):").pack(anchor="w", padx=8)
+        self.data_label = ttk.Label(self, text="Data (click a row to load it into the form for editing):")
+        self.data_label.pack(anchor="w", padx=8)
         table_frame = ttk.Frame(self)
         table_frame.pack(fill="both", expand=True, padx=8)
         self.tree = ttk.Treeview(table_frame, columns=("kind", "text"), show="headings")
@@ -471,7 +474,11 @@ class DataTab(ttk.Frame):
             ttk.Button(buttons, text="Save changes", command=self.save_node).pack(side="left")
             ttk.Button(buttons, text="Cancel", command=self.cancel_editing).pack(side="left", padx=4)
         else:
-            ttk.Button(self.form, text="Add node", command=self.add_node).grid(row=2, column=0, sticky="w", pady=4)
+            buttons = ttk.Frame(self.form)
+            buttons.grid(row=2, column=0, sticky="w", pady=4)
+            ttk.Button(buttons, text="Add node", command=self.add_node).pack(side="left")
+            ttk.Button(buttons, text="Add node with relationship(s)", command=lambda: self.add_node(True)).pack(side="left", padx=4)
+        self.refresh_suggestions()
 
     def node_properties(self, ontology):
         found = []
@@ -490,12 +497,16 @@ class DataTab(ttk.Frame):
         self.remember_property_values()
         self.selected_labels = [self.label_list.get(i) for i in self.label_list.curselection()]
         self.build_property_entries(self.props_frame, self.node_properties(self.ontology()), self.prop_values, "node")
+        self.refresh_suggestions()
 
     def build_property_entries(self, frame, properties, values, owner="node"):
         self.entries_owner = owner
         for child in frame.winfo_children():
             child.destroy()
-        self.entries = {}
+        self.entries = self.make_property_entries(frame, properties, values)
+
+    def make_property_entries(self, frame, properties, values):
+        entries = {}
         for row, prop in enumerate(properties):
             hint = prop.describe()
             if hint == "str":
@@ -507,12 +518,93 @@ class DataTab(ttk.Frame):
                 ttk.Combobox(frame, textvariable=variable, values=list(prop.choices), width=38).grid(row=row, column=1, sticky="w", pady=2)
             else:
                 ttk.Entry(frame, textvariable=variable, width=40).grid(row=row, column=1, sticky="w", pady=2)
-            self.entries[prop.name] = (variable, prop)
+            entries[prop.name] = (variable, prop)
+        return entries
 
     def remember_property_values(self):
         for name, (variable, prop) in self.entries.items():
             if variable.get():
                 self.prop_values[name] = variable.get()
+
+    def refresh_suggestions(self):
+        state = {}
+        for rel_type, row in self.suggestion_rows.items():
+            state[rel_type] = {
+                "enabled": row["enabled"].get(),
+                "endpoint": row["endpoint"].get(),
+                "values": {name: variable.get() for name, (variable, prop) in row["entries"].items()},
+            }
+        for child in self.suggestions_frame.winfo_children():
+            child.destroy()
+        self.suggestion_rows = {}
+        if self.kind.get() != "node" or self.is_editing("node"):
+            self.suggestions_frame.pack_forget()
+            return
+        labels = self.selected_labels
+        suggestions = [
+            rt for rt in self.ontology().relationship_types
+            if rt.source in labels or rt.target in labels
+        ]
+        if not suggestions:
+            self.suggestions_frame.pack_forget()
+            return
+        for rel_type in suggestions:
+            saved = state.get(rel_type, {})
+            new_is_source = rel_type.source in labels
+            other_type = rel_type.target if new_is_source else rel_type.source
+            matching = [self.node_title(node) for node in self.nodes if other_type in node["labels"]]
+            if new_is_source:
+                text = f"New {rel_type.source} -[{rel_type.name}]-> {rel_type.target}"
+            else:
+                text = f"{rel_type.source} -[{rel_type.name}]-> New {rel_type.target}"
+            row = ttk.Frame(self.suggestions_frame)
+            row.pack(fill="x", padx=6, pady=2)
+            enabled = tk.BooleanVar(value=saved.get("enabled", False))
+            ttk.Checkbutton(row, text=text, variable=enabled).grid(row=0, column=0, columnspan=2, sticky="w")
+            endpoint = tk.StringVar(value=saved.get("endpoint", ""))
+            values = dict(saved.get("values", {}))
+            ttk.Label(row, text=f"Other {other_type} node").grid(row=1, column=0, sticky="w", padx=(20, 4))
+            combo = ttk.Combobox(row, state="readonly" if matching else "disabled", values=matching, textvariable=endpoint, width=36)
+            combo.grid(row=1, column=1, sticky="w")
+            if endpoint.get() not in matching:
+                endpoint.set("")
+            entries = {}
+            if rel_type.properties:
+                props_frame = ttk.Frame(row)
+                props_frame.grid(row=2, column=1, sticky="w")
+                entries = self.make_property_entries(props_frame, rel_type.properties, values)
+            self.suggestion_rows[rel_type] = {"enabled": enabled, "endpoint": endpoint, "entries": entries}
+        self.suggestions_frame.pack(fill="x", padx=8, pady=4, before=self.data_label)
+
+    def hide_suggestions(self):
+        for child in self.suggestions_frame.winfo_children():
+            child.destroy()
+        self.suggestion_rows = {}
+        self.suggestions_frame.pack_forget()
+
+    def collect_suggested_relationships(self):
+        found = []
+        for rel_type, row in self.suggestion_rows.items():
+            if not row["enabled"].get():
+                continue
+            new_is_source = rel_type.source in self.selected_labels
+            other_type = rel_type.target if new_is_source else rel_type.source
+            other_id = self.selected_node_id(row["endpoint"])
+            if other_id is None:
+                raise ValueError(f"{rel_line(rel_type)}: select an existing {other_type} node, or untick it")
+            props = {}
+            for name, (variable, prop) in row["entries"].items():
+                value = variable.get().strip()
+                if not value:
+                    if prop.required:
+                        raise ValueError(f"{rel_line(rel_type)}: '{name}' is required")
+                    continue
+                try:
+                    props[name] = parse_value(value, prop)
+                except ValueError as error:
+                    raise ValueError(f"{rel_line(rel_type)}: '{name}': {error}") from None
+            found.append((rel_type, "source" if new_is_source else "target", other_id, props))
+        return found
 
     def collect_properties(self):
         props = {}
@@ -528,23 +620,33 @@ class DataTab(ttk.Frame):
                 raise ValueError(f"'{name}': {error}") from None
         return props
 
-    def add_node(self):
+    def add_node(self, with_relationships=False):
         self.selected_labels = [self.label_list.get(i) for i in self.label_list.curselection()]
         if not self.selected_labels:
             self.status.set("Select at least one label")
             return
         try:
             props = self.collect_properties()
+            suggested = self.collect_suggested_relationships() if with_relationships else []
         except ValueError as error:
             self.status.set(f"Node not added: {error}")
             return
         identifier = f"n{self.next_id}"
         self.next_id += 1
         self.nodes.append({"id": identifier, "labels": tuple(self.selected_labels), "props": props})
+        for rel_type, side, other_id, rel_props in suggested:
+            if side == "source":
+                self.relationships.append({"source": identifier, "type": rel_type.name, "target": other_id, "props": rel_props})
+            else:
+                self.relationships.append({"source": other_id, "type": rel_type.name, "target": identifier, "props": rel_props})
         self.refresh_tree()
-        self.status.set(f"Added {identifier}")
+        if suggested:
+            self.status.set(f"Added {identifier} with {len(suggested)} relationship(s)")
+        else:
+            self.status.set(f"Added {identifier}")
         self.prop_values = {}
         self.entries = {}
+        self.suggestion_rows = {}
         self.on_labels_change()
 
     def save_node(self):
@@ -613,6 +715,7 @@ class DataTab(ttk.Frame):
         self.rel_entries = {}
         self.entries = {}
         self.entries_owner = "relationship"
+        self.hide_suggestions()
         self.on_rel_change()
 
     def current_relationship(self):
