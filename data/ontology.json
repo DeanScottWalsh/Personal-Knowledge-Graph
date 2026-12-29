@@ -222,10 +222,14 @@
             "movie",
             "pdf",
             "article",
-            "folder youTubeVideo",
+            "folder",
+            "youTubeVideo",
             "website",
+            "browserHistory",
             "webpage",
-            "bookmark"
+            "bookmark",
+            "service",
+            "notes"
           ]
         },
         {
@@ -765,6 +769,31 @@
       "source": "Goal",
       "target": "Goal",
       "properties": []
+    },
+    {
+      "name": "INTERACTION",
+      "source": "Person",
+      "target": "Resource",
+      "properties": [
+        {
+          "name": "date",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "dateTime",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
     }
   ]
 }

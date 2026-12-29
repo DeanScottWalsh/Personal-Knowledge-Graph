@@ -61,7 +61,7 @@ Because the type lives in the ontology and not in the database, the two can disa
 
 - **Save to database** replaces the whole content of `graph.db` with the data currently listed in the Data tab. Anything in the file from an earlier save is overwritten. If the save fails with an error part way through, the file keeps its previous content.
 - **Load from database** replaces the data in the Data tab with the content of `graph.db`.
-- Saving is refused if the data does not fit the current ontology: a node has a label the ontology does not define, a required property is empty, a value does not fit its type, or a relationship joins two labels the ontology does not allow.
+- Saving is refused if the data does not fit the current ontology: a node has a label the ontology does not define, a required property is empty, a required-property identity conflicts with another node of the same label, a value does not fit its type, or a relationship joins two labels the ontology does not allow.
 - After loading, the node numbers in the tab (`n1`, `n2`) are the `node.id` values in the database.
 - Each save also rebuilds `search_index`, a full-text (FTS5) index of every node's properties: `title` holds the `name` or `is` value and `text` holds the rest. `storage.search(path, query)` returns matching node ids, word by word (for example `x.com/12345`).
 

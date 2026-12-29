@@ -18,6 +18,7 @@ from ontology import (
     PropertyDef,
     RelationshipType,
     convert_value,
+    node_identity,
     range_error,
     choice_error,
     value_matches,
@@ -280,8 +281,41 @@ def parse_visit_date(text):
     raise ValueError(f"unrecognised date '{text}'")
 
 
+def parse_visit_datetime(text):
+    """Return (YYYY-MM-DD, ISO datetime string) from a browsing history DateTime cell."""
+    text = text.strip()
+    if not text:
+        raise ValueError("missing date")
+    for parser in (
+        lambda t: datetime.fromisoformat(t.replace("Z", "+00:00")),
+    ):
+        try:
+            dt = parser(text)
+            return dt.date().isoformat(), dt.isoformat().replace("+00:00", "Z")
+        except ValueError:
+            pass
+    for fmt in (
+        "%d/%m/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return dt.date().isoformat(), dt.isoformat()
+        except ValueError:
+            pass
+    date_only = parse_visit_date(text)
+    return date_only, date_only
+
+
 def parse_history_csv(path):
-    """Return {url: last visit date} from an Edge history CSV with DateTime and NavigatedToUrl columns."""
+    """Return (visits_by_name, occurrences) from an Edge history CSV.
+
+    visits_by_name: {name: (lastVisited date, url, title)} — one entry per unique resource name,
+    keeping the most recent visit (and its URL). Name is PageTitle, or URL when PageTitle is blank.
+    occurrences: [(dateTime, date, name, url, title)] for every row, newest first by dateTime.
+    """
     with open(path, newline="", encoding="utf-8-sig") as file:
         rows = csv.reader(file)
         try:
@@ -290,23 +324,125 @@ def parse_history_csv(path):
             raise ValueError("the file is empty") from None
         date_index = next((i for i, name in enumerate(header) if "date" in name or "time" in name), None)
         url_index = next((i for i, name in enumerate(header) if "url" in name), None)
+        title_index = next((i for i, name in enumerate(header) if name == "pagetitle"), 2)
         if date_index is None or url_index is None:
             raise ValueError("expected columns DateTime and NavigatedToUrl")
         visits = {}
+        occurrences = []
         for number, row in enumerate(rows, start=2):
             url = row[url_index].strip() if url_index < len(row) else ""
             if not url:
                 continue
             date_text = row[date_index] if date_index < len(row) else ""
             try:
-                date = parse_visit_date(date_text)
+                date, date_time = parse_visit_datetime(date_text)
             except ValueError as error:
                 raise ValueError(f"line {number}: {error}") from None
-            if url not in visits or date > visits[url]:
-                visits[url] = date
+            title = row[title_index].strip() if title_index < len(row) else ""
+            name = title or url
+            occurrences.append((date_time, date, name, url, title))
+            prev = visits.get(name)
+            if prev is None or date_time > prev[0]:
+                visits[name] = (date_time, date, url, title)
     if not visits:
         raise ValueError("no rows with a URL were found")
-    return visits
+    occurrences.sort(key=lambda item: item[0], reverse=True)
+    return {name: (date, url, title) for name, (_dt, date, url, title) in visits.items()}, occurrences
+
+
+def pick_person_id(nodes):
+    for node in nodes:
+        if "Person" in node["labels"]:
+            return node["id"]
+    return None
+
+
+def merge_history_visits(nodes, relationships, visits_by_name, occurrences, next_id, person_id=None):
+    """Merge browser history into Resource nodes and add one INTERACTION relationship per occurrence.
+
+    visits_by_name: {name: (date, url, title)} keeping the most recent visit per resource name.
+    occurrences: [(dateTime, date, name, url, title)] for every visit row.
+    Returns (new, updated, added_interactions, next_id).
+    """
+    # Index existing Resource nodes by (name, type) identity and by url for matching legacy rows.
+    by_identity = {}
+    by_url = {}
+    for node in nodes:
+        if "Resource" not in node["labels"]:
+            continue
+        props = node["props"]
+        key = (props.get("name"), props.get("type"))
+        if key[0] and key[1] and key not in by_identity:
+            by_identity[key] = node
+        url = props.get("url")
+        if url and str(url) not in by_url:
+            by_url[str(url)] = node
+
+    new = updated = 0
+    name_to_node = {}
+    for name, (date, url, title) in visits_by_name.items():
+        identity_key = (name, "browserHistory")
+        node = by_identity.get(identity_key)
+        if node is None:
+            # Fallback: match legacy URL-named resource by URL, then rename/retag it.
+            node = by_url.get(url)
+        if node is None:
+            node = {
+                "id": f"n{next_id}",
+                "labels": ("Resource",),
+                "props": {"name": name, "type": "browserHistory", "url": url, "lastVisited": date},
+            }
+            next_id += 1
+            nodes.append(node)
+            new += 1
+        else:
+            props = node["props"]
+            changed = False
+            if props.get("name") != name:
+                props["name"] = name
+                changed = True
+            if props.get("type") != "browserHistory":
+                props["type"] = "browserHistory"
+                changed = True
+            current = props.get("lastVisited")
+            if not current or date > str(current):
+                props["lastVisited"] = date
+                # URL belongs to the most recent visit for this name.
+                if url and props.get("url") != url:
+                    props["url"] = url
+                changed = True
+            elif not props.get("url") and url:
+                props["url"] = url
+                changed = True
+            if changed:
+                updated += 1
+        by_identity[identity_key] = node
+        if url:
+            by_url[str(url)] = node
+        name_to_node[name] = node
+
+    added_interactions = 0
+    if person_id is None:
+        person_id = pick_person_id(nodes)
+    if person_id is not None and occurrences:
+        new_rels = []
+        for date_time, date, name, url, title in occurrences:
+            node = name_to_node.get(name)
+            if node is None:
+                # Name may have been blank in a way not represented; should not happen.
+                node = by_url.get(url)
+            if node is None:
+                continue
+            new_rels.append({
+                "source": person_id,
+                "type": "INTERACTION",
+                "target": node["id"],
+                "props": {"date": date, "dateTime": date_time},
+            })
+        # Most recent first; occurrences are already sorted newest-first.
+        relationships[:] = new_rels + [r for r in relationships if r.get("type") != "INTERACTION"]
+        added_interactions = len(new_rels)
+    return new, updated, added_interactions, next_id
 
 
 class EditorTab(ttk.Frame):
@@ -402,6 +538,7 @@ class DataTab(ttk.Frame):
         self.rel_prop_values = {}
         self.entries = {}
         self.entries_owner = None
+        self._press_selection = ()
         self.suggestion_rows = {}
         self.editing = None
         self.kind = tk.StringVar(value="node")
@@ -465,6 +602,8 @@ class DataTab(ttk.Frame):
         scrollbar.pack(side="right", fill="y")
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_item_select)
+        self.tree.bind("<ButtonPress-1>", self.on_tree_press)
+        self.tree.bind("<ButtonRelease-1>", self.on_tree_click)
         buttons = ttk.Frame(self.content)
         buttons.pack(fill="x", padx=8, pady=4)
         ttk.Button(buttons, text="Delete selected", command=self.delete_selected).pack(side="left")
@@ -550,25 +689,31 @@ class DataTab(ttk.Frame):
 
     def build_node_form(self, ontology):
         labels = [nt.name for nt in ontology.node_types]
-        row = self.form
-        ttk.Label(row, text="Labels (select one or more)").grid(row=0, column=0, sticky="w")
-        self.label_list = tk.Listbox(row, selectmode="extended", height=5, exportselection=False)
+        self.form.columnconfigure(1, weight=1)
+        left = ttk.Frame(self.form)
+        left.grid(row=0, column=0, sticky="nw")
+        ttk.Label(left, text="Labels (select one or more)").pack(anchor="w")
+        self.label_list = tk.Listbox(left, selectmode="extended", height=min(len(labels), 10), exportselection=False)
+        selected_indices = []
         for index, label in enumerate(labels):
             self.label_list.insert("end", label)
             if label in self.selected_labels:
                 self.label_list.selection_set(index)
-        self.label_list.grid(row=1, column=0, sticky="w")
+                selected_indices.append(index)
+        if selected_indices:
+            self.label_list.see(selected_indices[0])
+        self.label_list.pack(anchor="w", pady=(2, 0))
         self.label_list.bind("<<ListboxSelect>>", self.on_labels_change)
-        self.props_frame = ttk.Frame(row)
-        self.props_frame.grid(row=0, column=1, rowspan=2, sticky="nw", padx=16)
+        self.props_frame = ttk.Frame(self.form)
+        self.props_frame.grid(row=0, column=1, sticky="nw", padx=16)
         self.build_property_entries(self.props_frame, self.node_properties(ontology), self.prop_values, "node")
         if self.is_editing("node"):
             buttons = ttk.Frame(self.form)
-            buttons.grid(row=2, column=0, sticky="w", pady=4)
+            buttons.grid(row=1, column=0, columnspan=2, sticky="w", pady=4)
             ttk.Button(buttons, text="Save changes", command=self.save_node).pack(side="left")
             ttk.Button(buttons, text="Cancel", command=self.cancel_editing).pack(side="left", padx=4)
         else:
-            ttk.Button(self.form, text="Add node", command=self.add_node).grid(row=2, column=0, sticky="w", pady=4)
+            ttk.Button(self.form, text="Add node", command=self.add_node).grid(row=1, column=0, columnspan=2, sticky="w", pady=4)
         self.refresh_suggestions()
 
     def node_properties(self, ontology):
@@ -598,12 +743,15 @@ class DataTab(ttk.Frame):
 
     def make_property_entries(self, frame, properties, values):
         entries = {}
+        frame.columnconfigure(1, weight=1)
         for row, prop in enumerate(properties):
             hint = prop.describe()
             if hint == "str":
                 hint = ""
             label_text = prop.name + ("*" if prop.required else "") + (f" ({hint})" if hint else "")
-            ttk.Label(frame, text=label_text).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Label(frame, text=label_text, wraplength=260, justify="left").grid(
+                row=row, column=0, sticky="w", padx=(0, 8), pady=2
+            )
             variable = tk.StringVar(value=values.get(prop.name, ""))
             if prop.choices:
                 ttk.Combobox(frame, textvariable=variable, values=list(prop.choices), width=38).grid(row=row, column=1, sticky="w", pady=2)
@@ -723,6 +871,18 @@ class DataTab(ttk.Frame):
         except ValueError as error:
             self.status.set(f"Node not added: {error}")
             return
+        candidate = {"id": None, "labels": tuple(self.selected_labels), "props": props}
+        identity = node_identity(candidate, self.ontology())
+        if identity is not None:
+            for other in self.nodes:
+                if node_identity(other, self.ontology()) == identity:
+                    label, names, values = identity
+                    shown = ", ".join(f"{name}='{format_value(value)}'" for name, value in zip(names, values))
+                    self.status.set(
+                        f"Node not added: {label} requires a unique value for {shown} "
+                        f"(already used by {self.node_title(other)})"
+                    )
+                    return
         identifier = f"n{self.next_id}"
         self.next_id += 1
         self.nodes.append({"id": identifier, "labels": tuple(self.selected_labels), "props": props})
@@ -753,6 +913,20 @@ class DataTab(ttk.Frame):
             self.status.set(f"Changes not saved: {error}")
             return
         labels = tuple(self.selected_labels)
+        candidate = {**node, "labels": labels, "props": props}
+        identity = node_identity(candidate, self.ontology())
+        if identity is not None:
+            for other in self.nodes:
+                if other is node:
+                    continue
+                if node_identity(other, self.ontology()) == identity:
+                    label, names, values = identity
+                    shown = ", ".join(f"{name}='{format_value(value)}'" for name, value in zip(names, values))
+                    self.status.set(
+                        f"Changes not saved: {label} requires a unique value for {shown} "
+                        f"(already used by {self.node_title(other)})"
+                    )
+                    return
         if labels != node["labels"]:
             problem = self.label_change_problem(node, labels)
             if problem:
@@ -817,9 +991,13 @@ class DataTab(ttk.Frame):
         return self.relationships_available[index]
 
     def on_rel_change(self, event=None):
-        if event is not None and not self.is_editing("relationship"):
-            self.from_choice.set("")
-            self.to_choice.set("")
+        if event is not None:
+            if not self.is_editing("relationship"):
+                self.from_choice.set("")
+                self.to_choice.set("")
+            for name, (variable, prop) in self.entries.items():
+                if variable.get():
+                    self.rel_prop_values[name] = variable.get()
         for child in self.endpoint_frame.winfo_children():
             child.destroy()
         for child in self.rel_props_frame.winfo_children():
@@ -964,13 +1142,31 @@ class DataTab(ttk.Frame):
             self.build_form()
             self.status.set(f"Editing {self.describe_relationship(rel)}. Change its values, then choose Save changes or Cancel.")
 
+    def on_tree_press(self, event):
+        self._press_selection = tuple(self.tree.selection())
+
+    def on_tree_click(self, event):
+        if event.state & 0x0001 or event.state & 0x0004:  # Shift or Control held for multi-select
+            return
+        row = self.tree.identify_row(event.y)
+        if row and row in self._press_selection and self.tree.selection() == (row,):
+            self.on_item_select()
+
     def relationship_index(self, rel):
         source = self.node_by_id(rel["source"])
         target = self.node_by_id(rel["target"])
+        if source is None or target is None:
+            return None
+        prop_names = set(rel["props"])
+        best_index = None
+        best_score = None
         for index, rt in enumerate(self.ontology().relationship_types):
             if rt.name == rel["type"] and rt.source in source["labels"] and rt.target in target["labels"]:
-                return index
-        return None
+                rt_prop_names = {p.name for p in rt.properties}
+                score = 2 * len(prop_names - rt_prop_names) + len(rt_prop_names - prop_names)
+                if best_score is None or score < best_score:
+                    best_index, best_score = index, score
+        return best_index
 
     def update_filter_tabs(self):
         selected = self.filter_label
@@ -1021,6 +1217,10 @@ class DataTab(ttk.Frame):
         selection = self.tree.selection()
         if not selection:
             return
+        items = [str(self.tree.item(iid, "values")[1]) for iid in selection]
+        shown = "\n".join(items[:5]) + (f"\n... and {len(items) - 5} more" if len(items) > 5 else "")
+        if not messagebox.askyesno("Delete selected", f"Delete {len(selection)} item(s)?\n\n{shown}"):
+            return
         removed_nodes = set()
         removed_rels = set()
         for item in selection:
@@ -1067,6 +1267,7 @@ class DataTab(ttk.Frame):
     def validate_data(self):
         ontology = self.ontology()
         labels = [nt.name for nt in ontology.node_types]
+        seen = {}
         for node in self.nodes:
             for label in node["labels"]:
                 if label not in labels:
@@ -1074,7 +1275,18 @@ class DataTab(ttk.Frame):
                 for prop in ontology.node_type(label).properties:
                     if prop.required and not node["props"].get(prop.name):
                         raise ValueError(f"{self.node_title(node)}: '{prop.name}' is required")
-                check_type(self.node_title(node), prop, node["props"].get(prop.name))
+                    check_type(self.node_title(node), prop, node["props"].get(prop.name))
+            identity = node_identity(node, ontology)
+            if identity is not None:
+                other = seen.get(identity)
+                if other is not None:
+                    label, names, values = identity
+                    shown = ", ".join(f"{name}='{format_value(value)}'" for name, value in zip(names, values))
+                    raise ValueError(
+                        f"{self.node_title(node)} conflicts with {self.node_title(other)}: "
+                        f"{label} requires a unique value for {shown}"
+                    )
+                seen[identity] = node
         for rel in self.relationships:
             source = self.node_by_id(rel["source"])
             target = self.node_by_id(rel["target"])
@@ -1123,33 +1335,27 @@ class DataTab(ttk.Frame):
             messagebox.showerror("Import", f"Could not import {Path(path).name}: {error}")
 
     def import_history(self, path):
-        visits = parse_history_csv(path)
-        existing = {
-            str(node["props"]["url"]): node
-            for node in self.nodes
-            if node["props"].get("url")
-        }
-        new = updated = 0
-        for url, date in visits.items():
-            node = existing.get(url)
-            if node is None:
-                node = {
-                    "id": f"n{self.next_id}",
-                    "labels": ("Resource",),
-                    "props": {"name": url, "type": "webpage", "url": url, "lastVisited": date},
-                }
-                self.next_id += 1
-                self.nodes.append(node)
-                existing[url] = node
-                new += 1
-            else:
-                current = node["props"].get("lastVisited")
-                if not current or date > current:
-                    node["props"]["lastVisited"] = date
-                    updated += 1
+        visits_by_name, occurrences = parse_history_csv(path)
+        loaded_db = False
+        if not self.nodes and not self.relationships and DATABASE_FILE.exists():
+            try:
+                self.read_database()
+            except (ValueError, sqlite3.Error, OSError) as error:
+                self.status.set(f"Not imported: could not load {DATABASE_FILE.name} first ({error})")
+                return
+            loaded_db = True
+        person_id = pick_person_id(self.nodes)
+        new, updated, interactions, self.next_id = merge_history_visits(
+            self.nodes, self.relationships, visits_by_name, occurrences, self.next_id, person_id
+        )
+        if self.editing is not None or self.entries:
+            self.cancel_editing()
         self.refresh_tree()
+        prefix = f"Loaded {DATABASE_FILE.name} into the empty Data tab first. " if loaded_db else ""
+        person_note = "" if person_id is not None else " No Person node found, so no INTERACTION relationships were created."
         self.status.set(
-            f"Imported {len(visits)} URLs: {new} new resources, {updated} updated. "
+            f"{prefix}Imported {len(occurrences)} visits ({len(visits_by_name)} unique resource names): "
+            f"{new} new resources, {updated} updated, {interactions} INTERACTION relationships created.{person_note} "
             "Use Save to database to keep them."
         )
 
@@ -1164,6 +1370,11 @@ class DataTab(ttk.Frame):
         self.saved_data = copy.deepcopy((self.nodes, self.relationships))
         self.status.set(f"Saved {len(self.nodes)} nodes and {len(self.relationships)} relationships to {DATABASE_FILE.name}")
 
+    def read_database(self):
+        self.nodes, self.relationships = load_graph(DATABASE_FILE, self.ontology())
+        self.next_id = max((int(node["id"][1:]) for node in self.nodes), default=0) + 1
+        self.saved_data = copy.deepcopy((self.nodes, self.relationships))
+
     def load_from_database(self):
         if not DATABASE_FILE.exists():
             self.status.set(f"{DATABASE_FILE.name} does not exist yet")
@@ -1173,12 +1384,10 @@ class DataTab(ttk.Frame):
         ):
             return
         try:
-            self.nodes, self.relationships = load_graph(DATABASE_FILE, self.ontology())
+            self.read_database()
         except (ValueError, sqlite3.Error, OSError) as error:
             self.status.set(f"Not loaded: {error}")
             return
-        self.next_id = max((int(node["id"][1:]) for node in self.nodes), default=0) + 1
-        self.saved_data = copy.deepcopy((self.nodes, self.relationships))
         self.refresh_tree()
         self.status.set(f"Loaded {len(self.nodes)} nodes and {len(self.relationships)} relationships from {DATABASE_FILE.name}")
         self.cancel_editing()

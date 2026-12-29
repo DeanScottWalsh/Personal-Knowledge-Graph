@@ -69,6 +69,30 @@ def value_matches(value, prop_type):
     return True
 
 
+def required_key(ontology, labels):
+    """Return (label, prop_names) for the first label that defines required properties, else None."""
+    for label in labels:
+        try:
+            node_type = ontology.node_type(label)
+        except KeyError:
+            continue
+        names = tuple(prop.name for prop in node_type.required_properties())
+        if names:
+            return label, names
+    return None
+
+
+def node_identity(node, ontology):
+    key = required_key(ontology, node["labels"])
+    if key is None:
+        return None
+    label, names = key
+    values = tuple(node["props"].get(name) for name in names)
+    if any(value in (None, "", []) for value in values):
+        return None
+    return label, names, values
+
+
 @dataclass(frozen=True)
 class PropertyDef:
     name: str
@@ -97,6 +121,9 @@ class PropertyDef:
 class NodeType:
     name: str
     properties: tuple[PropertyDef, ...] = ()
+
+    def required_properties(self):
+        return tuple(prop for prop in self.properties if prop.required)
 
 
 @dataclass(frozen=True)
