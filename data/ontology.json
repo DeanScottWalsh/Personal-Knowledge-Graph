@@ -33,6 +33,15 @@
             "idle",
             "closed"
           ]
+        },
+        {
+          "name": "folder",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
         }
       ]
     },
@@ -792,8 +801,27 @@
           "high": null,
           "unit": "",
           "choices": []
+        },
+        {
+          "name": "kind",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            "visit",
+            "modified",
+            "bookmarked"
+          ]
         }
       ]
+    },
+    {
+      "name": "HAS",
+      "source": "Project",
+      "target": "Resource",
+      "properties": []
     }
   ]
 }

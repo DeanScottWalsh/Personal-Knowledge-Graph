@@ -230,6 +230,33 @@ def search(path, query, limit=50):
         connection.close()
 
 
+def load_persons(path, ontology):
+    """Return only Person nodes from the database (skips loading relationships)."""
+    connection = connect(path)
+    try:
+        nodes = []
+        for (row_id,) in connection.execute(
+            "SELECT n.id FROM node n JOIN node_label l ON l.node_id = n.id "
+            "WHERE l.label = 'Person' GROUP BY n.id ORDER BY n.id"
+        ):
+            labels = tuple(
+                row[0]
+                for row in connection.execute(
+                    "SELECT label FROM node_label WHERE node_id = ? ORDER BY rowid", (row_id,)
+                )
+            )
+            props = {}
+            for name, value, number, _ in connection.execute(
+                "SELECT name, value, value_num, value_date FROM node_property WHERE node_id = ? ORDER BY rowid",
+                (row_id,),
+            ):
+                props[name] = decode(value, property_type(ontology, labels, name), number)
+            nodes.append({"id": f"n{row_id}", "labels": labels, "props": props})
+        return nodes
+    finally:
+        connection.close()
+
+
 def load_graph(path, ontology):
     """Return (nodes, relationships) read from the database file."""
     connection = connect(path)

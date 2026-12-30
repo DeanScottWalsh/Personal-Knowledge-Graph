@@ -135,7 +135,7 @@ class RelationshipType:
 
 
 NODE_TYPES: tuple[NodeType, ...] = (
-    NodeType("Project", (PropertyDef("name", required=True),)),
+    NodeType("Project", (PropertyDef("name", required=True), PropertyDef("folder"))),
     NodeType("Question", (PropertyDef("is", required=True),)),
     NodeType("Activity", (PropertyDef("name", required=True),)),
     NodeType("Topic", (
@@ -173,6 +173,7 @@ RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
         ("USES", "Resource", "Question"),
         ("PART_OF", "Project", "Activity"),
         ("HAS", "Project", "Topic"),
+        ("HAS", "Project", "Resource"),
         ("HAS", "Person", "Goal"),
         ("HAS", "Activity", "Goal"),
         ("HAS", "Goal", "Activity"),

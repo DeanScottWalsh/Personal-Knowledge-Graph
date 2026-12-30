@@ -5,9 +5,15 @@ A small desktop program for defining a graph ontology and entering data that fol
 ## Requirements
 
 - Python 3.10 or later with tkinter included.
-- No third-party packages. A virtual environment is in `venv`.
+- Two third-party packages used only for reading PDF text during notes import, listed in `requirements.txt`: `pypdf` and `fonttools` (which `pypdf` uses to decode certain embedded fonts accurately). Both are installed in the system `python` and in the `venv` virtual environment. They must be installed for the same Python interpreter that runs the program. To install them for whichever Python you use, run `python -m pip install -r requirements.txt` (or `venv\Scripts\python.exe -m pip install -r requirements.txt` for `venv`). Everything else uses the standard library.
 
 ## Run
+
+```
+python src\gui.py
+```
+
+or with the virtual environment:
 
 ```
 venv\Scripts\python.exe src\gui.py
@@ -19,11 +25,12 @@ venv\Scripts\python.exe src\gui.py
 |---|---|
 | `src/` | The program code |
 | `src/ontology.py` | The built-in default ontology (node types, properties and relationships) |
-| `src/gui.py` | The window: the Ontology tab and the Data tab |
+| `src/gui.py` | The window: the Ontology tab, the Data tab and the Settings tab |
 | `src/storage.py` | The SQLite table definitions and the save and load routines |
 | `data/` | Saved files, created when first needed |
 | `data/ontology.json` | The ontology as last saved from the Ontology tab. If it exists, it loads at start-up instead of the built-in default |
 | `data/graph.db` | The SQLite database holding the saved data |
+| `data/settings.json` | App settings, including the chosen owner (`Person` primary user or `App`); written immediately by the Settings tab |
 | `docs/` | Reference material |
 | `docs/sqlite_schema.md` | Description of the database tables, how the ontology maps onto them and example queries |
 
@@ -35,7 +42,24 @@ venv\Scripts\python.exe src\gui.py
 - **Relationships follow the node:** *Save changes* rewrites the existing node; it does not create a new one. If the node is in relationships and you change its name or labels, the program shows those relationships and asks you to confirm. It refuses a label change that would leave a relationship the ontology does not allow. To add a node that resembles an existing one, choose *Cancel* first.
 - The Data tab lists every node and relationship. A row of filter buttons sits below the new-relationship fields: *All*, or one per node label from the ontology. A label shows only nodes with that label, plus every relationship they take part in, on either side. The row scrolls horizontally (scrollbar or mouse wheel) when the labels do not fit.
 - The whole Data tab scrolls vertically (scrollbar on the right or mouse wheel), so long forms with many suggested relationships never hide the data list or the buttons.
-- **Importing:** *Import* opens a dialog. *Edge browsing history (CSV)* reads a file with `DateTime`, `NavigatedToUrl` and `PageTitle` (column C) columns. It keeps one Resource per unique `name` (`PageTitle`, or the URL when the title is blank) with `type = browserHistory` and `lastVisited`/`url` from the most recent visit. It also creates one `Person -[INTERACTION]-> Resource` relationship for every visit row (`date` and full `dateTime`), stored newest-first. Re-importing replaces previous `INTERACTION` relationships. If the Data tab is empty and `data/graph.db` exists, importing loads `graph.db` first. Nothing is written until you choose *Save to database*.
+- **Importing:** an **Import** panel at the very top of the Data tab (above the *Add:* form) has three rows, each with an instruction label followed by an **Import** button:
+  - `download bookmarks from Firefox and select file` -> **Import** (Firefox bookmarks import, see below)
+  - `Download browsing history from Edge and select file` -> **Import** (Edge browsing history import, see below)
+  - `import notes, pdfs, text files and word documents` -> **Import** (notes import, see below)
+
+  If the Data tab is empty and `data/graph.db` exists, importing loads `graph.db` first. Nothing is written until you choose *Save to database*.
+  - The browsing history row (*Download browsing history from Edge and select file*) asks for an Edge browsing history CSV file with `DateTime`, `NavigatedToUrl` and `PageTitle` (column C) columns. It keeps one Resource per unique `name` (`PageTitle`, or the URL when the title is blank) with `type = browserHistory` and `lastVisited`/`url` from the most recent visit. It also creates one `Person -[INTERACTION]-> Resource` relationship for every visit row (`kind = "visit"`, `date` and full `dateTime`), stored newest-first. Re-importing replaces previous visit `INTERACTION` relationships (`kind` unset or `"visit"`) but keeps bookmark `INTERACTION`s (`kind = "bookmarked"`) and note-modification `INTERACTION`s (`kind = "modified"`).
+  - The bookmarks row (*download bookmarks from Firefox and select file*) asks for a Firefox JSON bookmarks backup (Firefox *Bookmarks -> Manage Bookmarks -> Import and Backup -> Backup...*). It walks the nested bookmark folders and creates one Resource per unique bookmarked URL with `type = "bookmark"`, `name` (the bookmark title, or the URL when blank; disambiguated with a numeric suffix if two different URLs share a title), `url` and `savedDate` (the **upload date**: first import date, kept on re-import). It also creates one `Person -[INTERACTION]-> Resource` edge per bookmark entry (using the owner `Person`, or the first `Person` node in the graph when the owner is App — see **Settings tab**) with `kind = "bookmarked"`, `date` and `dateTime` from Firefox's `dateAdded` timestamp, newest-first — so a URL bookmarked twice keeps both dates on one Resource. Re-importing updates Resources in place by URL (keeping their `savedDate`) and replaces only `kind = "bookmarked"` `INTERACTION` edges, leaving browser visits (`visit`) and note modifications (`modified`) untouched.
+  - The notes row (*import notes, pdfs, text files and word documents*) imports local note files (`.txt`, `.md`, `.docx`, `.pdf`) as Resources with `type = "notes"`. You can choose individual files or a folder (optionally including subfolders). Each note Resource gets `name` (the filename), `url` (the full file path), `savedDate` (the **upload date**: the date it was first imported into the graph, `YYYY-MM-DD`, kept on later re-imports) and `description` (the extracted text, up to 20,000 characters, so notes are full-text searchable). `.txt`/`.md` are read as UTF-8 (with Windows ANSI fallback), `.docx` via its document XML, and `.pdf` via `pypdf`. Re-importing matches existing `type = "notes"` resources by file path and updates them in place (keeping their relationships and IDs). If two different files share a filename, a folder prefix is added so `(name, type)` stays unique. Files whose text cannot be read (for example password-protected PDFs or scanned PDFs with no text layer) are still imported with their metadata and listed in a warning.
+    - **Last-modified interaction:** note imports also create one `Person -[INTERACTION]-> Resource` edge per note (using the owner `Person`, or the first `Person` node in the graph when the owner is App — see **Settings tab**) with `kind = "modified"`, `date` (last-modified date, `YYYY-MM-DD`) and `dateTime` (last-modified timestamp). Re-importing updates this edge in place when the file's last-modified time changes rather than adding duplicates. If the graph has no `Person` node, these edges are skipped and a note in the status line says so.
+    - **Optional HAS relationships:** the *Import local notes* dialog has an optional checkbox **Add HAS relationships from a Project to the imported notes** with a Project dropdown (existing `Project` nodes; populated from `graph.db` even if the Data tab has not been loaded yet). Ticking it adds a `Project -[HAS]-> Resource` edge from the chosen Project to each imported note, without duplicating edges that already exist. `Project -> Resource` `HAS` takes no properties.
+- **Project folders:** `Project` has an optional `folder` property for a local folder path (surrounding quotes from *Copy as path* are handled). When you **add a Project node** with `folder` filled in, all `.txt`, `.md`, `.docx` and `.pdf` files in that folder (including subfolders) are immediately imported into the Data tab as `type = "notes"` Resources using the same rules as *Import notes*, and the new `Project` is automatically linked to them with `HAS` relationships (`Project -[HAS]-> Resource`). Notes and relationships are not saved to `graph.db` until you choose *Save to database*. This runs when adding the node (not when editing an existing node); to re-scan a project's folder later, use the notes **Import** button at the top (tick the HAS option in the dialog to link to that Project).
+- **Settings tab (owner / primary user):** choose who is treated as you in relationships.
+  - **Set an existing Person as owner (primary user):** pick a `Person` from the dropdown and click *Set as owner*. The dropdown lists `Person` nodes from the Data tab (or straight from `data/graph.db` when the Data tab is empty). Choosing a Person that is only in `graph.db` loads the database into the Data tab first so relationships can point to them.
+  - **Create a new Person and set them as owner at the same time:** fill in the `Person` fields (`name` required; `email`, `phone`, `address` optional) and click *Create Person and set as owner*. This adds the `Person` node to the Data tab and immediately makes them the owner. Duplicate names are refused (pick them from the existing-Person dropdown instead). Like other Data tab additions, the new node is written to `graph.db` when you click *Save to database*.
+  - **Set owner to App (default):** resets to the default app behavior.
+  - **What the owner affects:** when a `Person` is the owner, that Person is used as the source `Person` in every automatically created relationship (`INTERACTION` edges with `kind = "visit"` from Edge browsing history, `kind = "bookmarked"` from Firefox bookmarks, and `kind = "modified"` from note last-modified timestamps and project-folder note imports). When the owner is App, automatic relationships use the first `Person` node in the graph (or are skipped with a status note if there is no `Person`). The owner `Person` is also placed first and pre-selected for `Person` endpoints in suggested relationships (when adding a node with relationships) and in new relationship forms, without overwriting a choice you have already made.
+  - **Persistence:** the owner choice is saved immediately to `data/settings.json` (you do not need *Save to database*) and reloaded at start-up. Renaming the owner `Person` in the Data tab updates the saved owner name automatically.
 - **Saving data:** *Save to database* writes everything listed in the Data tab to `data/graph.db`, replacing its previous content. *Load from database* reads it back.
 - **Data checks:** saving is refused if a node uses a label the ontology does not define, a required property is empty, a value does not fit its type or range, a node's required-property identity conflicts with another node of the same label (one required property must be unique; two required properties must be unique as a pair), or a relationship joins two labels the ontology does not allow.
 
@@ -71,7 +95,7 @@ Resource SUPPORTS Idea: strength:float(0..100)[%]*
 
 ## Unsaved changes
 
-When the window is closed, the program checks both tabs and asks before closing if anything would be lost. Choose *Yes* to close and lose the changes, or *No* to go back.
+When the window is closed, the program checks for unsaved changes and asks before closing if anything would be lost. Choose *Yes* to close and lose the changes, or *No* to go back.
 
 - *Ontology tab:* the text differs from what was last loaded or saved with *Save*. *Apply* and *Reset to defaults* do not count as saving.
 - *Data tab:* the nodes or relationships differ from what was last loaded from or saved to the database, or a form holds typed values that have not been added with *Add node*, *Add relationship* or *Save changes*.

@@ -5,7 +5,7 @@ import re
 import sqlite3
 import unicodedata
 import tkinter as tk
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -23,11 +23,39 @@ from ontology import (
     choice_error,
     value_matches,
 )
-from storage import load_graph, save_graph
+from storage import load_graph, load_persons, save_graph
+from notes_import import collect_note_files, merge_note_files
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_FILE = DATA_DIR / "ontology.json"
 DATABASE_FILE = DATA_DIR / "graph.db"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+
+
+def load_owner(path):
+    """Load the owner setting from a JSON settings file.
+
+    Returns {"type": "person", "name": <Person name>} or {"type": "app"} (the default).
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"type": "app"}
+    if not isinstance(data, dict):
+        return {"type": "app"}
+    owner = data.get("owner")
+    if not isinstance(owner, dict):
+        return {"type": "app"}
+    if owner.get("type") == "person" and str(owner.get("name") or "").strip():
+        return {"type": "person", "name": str(owner["name"]).strip()}
+    return {"type": "app"}
+
+
+def save_owner(path, owner):
+    """Persist the owner setting to a JSON settings file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"owner": owner}, indent=2) + "\n", encoding="utf-8")
 
 
 def clean_text(text):
@@ -437,12 +465,203 @@ def merge_history_visits(nodes, relationships, visits_by_name, occurrences, next
                 "source": person_id,
                 "type": "INTERACTION",
                 "target": node["id"],
-                "props": {"date": date, "dateTime": date_time},
+                "props": {"date": date, "dateTime": date_time, "kind": "visit"},
             })
         # Most recent first; occurrences are already sorted newest-first.
-        relationships[:] = new_rels + [r for r in relationships if r.get("type") != "INTERACTION"]
+        # Replace only browser-visit INTERACTIONs; keep non-visit ones (e.g. kind='modified').
+        preserved = [
+            r for r in relationships
+            if r.get("type") != "INTERACTION"
+            or r.get("props", {}).get("kind") not in (None, "", "visit")
+        ]
+        relationships[:] = new_rels + preserved
         added_interactions = len(new_rels)
     return new, updated, added_interactions, next_id
+
+
+def parse_firefox_timestamp(value):
+    """Convert a Firefox PRTime timestamp (microseconds since epoch) to (date, ISO datetime)."""
+    dt = datetime.fromtimestamp(int(value) / 1_000_000)
+    return dt.date().isoformat(), dt.isoformat(timespec="seconds")
+
+
+def parse_firefox_bookmarks(path):
+    """Return (bookmarks_by_url, occurrences) from a Firefox JSON bookmarks backup.
+
+    Walks nested bookmark folders (text/x-moz-place-container) and collects bookmark items
+    (text/x-moz-place) with a non-empty uri. Timestamps come from dateAdded (falling back to
+    lastModified), stored in microseconds.
+
+    bookmarks_by_url: {url: (date, date_time, title)} — one entry per unique URL, keeping the
+    most recent bookmark's title. Name defaults to title, or URL when title is blank.
+    occurrences: [(dateTime, date, url, title)] for every bookmark entry, newest first.
+    """
+    with open(path, encoding="utf-8-sig") as file:
+        try:
+            data = json.load(file)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"not valid JSON: {error.msg} (line {error.lineno})") from None
+    if not isinstance(data, dict) or not isinstance(data.get("children"), list):
+        raise ValueError("expected a Firefox bookmarks JSON backup with a root object containing 'children'")
+
+    occurrences = []
+    skipped_timestamps = 0
+
+    def walk(node):
+        nonlocal skipped_timestamps
+        if not isinstance(node, dict):
+            return
+        node_type = node.get("type")
+        uri = str(node.get("uri") or "").strip()
+        if node_type != "text/x-moz-place-container" and uri:
+            title = str(node.get("title") or "").strip()
+            raw_stamp = node.get("dateAdded", node.get("lastModified"))
+            if raw_stamp is None:
+                raw_stamp = node.get("lastModified")
+            try:
+                date_str, date_time = parse_firefox_timestamp(raw_stamp)
+            except (TypeError, ValueError, OverflowError, OSError):
+                skipped_timestamps += 1
+                return
+            occurrences.append((date_time, date_str, uri, title))
+            return
+        for child in node.get("children") or []:
+            walk(child)
+
+    walk(data)
+    if not occurrences:
+        detail = " (all bookmark entries had invalid timestamps)" if skipped_timestamps else ""
+        raise ValueError(f"no bookmark entries with a URL and valid dateAdded timestamp were found{detail}")
+
+    occurrences.sort(key=lambda item: item[0], reverse=True)
+    bookmarks_by_url = {}
+    for date_time, date_str, url, title in occurrences:
+        if url not in bookmarks_by_url:
+            bookmarks_by_url[url] = (date_str, date_time, title)
+    return bookmarks_by_url, occurrences
+
+
+def merge_firefox_bookmarks(
+    nodes,
+    relationships,
+    bookmarks_by_url,
+    occurrences,
+    next_id,
+    person_id=None,
+    upload_date=None,
+):
+    """Merge Firefox bookmarks into type='bookmark' Resource nodes and bookmarked INTERACTIONs.
+
+    One Resource per unique bookmarked URL (matched by url among type='bookmark' Resources),
+    with name = bookmark title (or URL when blank, disambiguated if another URL uses that name),
+    url, and savedDate = upload date (existing non-empty savedDate is kept on re-import).
+
+    When person_id is given, replaces existing INTERACTION edges with kind='bookmarked' with one
+    edge per bookmark entry (kind='bookmarked', date, dateTime from dateAdded, newest first).
+    Browser-visit and note-modified INTERACTIONs and all other relationships are left untouched.
+
+    Returns (new, updated, unchanged, added_interactions, next_id).
+    """
+    if upload_date is None:
+        upload_date = date.today().isoformat()
+
+    by_url = {}
+    other_bookmark_names = set()
+    matched_nodes = set()
+    for node in nodes:
+        if "Resource" in node["labels"] and node["props"].get("type") == "bookmark":
+            url = str(node["props"].get("url") or "")
+            if url and url not in by_url:
+                by_url[url] = node
+
+    # Order by most recent bookmark first for deterministic name assignment.
+    ordered_urls = sorted(bookmarks_by_url, key=lambda u: bookmarks_by_url[u][1], reverse=True)
+
+    matched = []
+    for url in ordered_urls:
+        _date_str, _dt_str, title = bookmarks_by_url[url]
+        node = by_url.get(url)
+        matched.append((url, title, node))
+        if node is not None:
+            matched_nodes.add(node["id"])
+
+    for node in nodes:
+        if (
+            "Resource" in node["labels"]
+            and node["props"].get("type") == "bookmark"
+            and node["id"] not in matched_nodes
+        ):
+            name = node["props"].get("name")
+            if name:
+                other_bookmark_names.add(name)
+
+    new = updated = unchanged = 0
+    url_to_node = {}
+    assigned_names = set()
+    for url, title, node in matched:
+        base_name = title or url
+        name = base_name
+        suffix = 2
+        while name in other_bookmark_names or name in assigned_names:
+            name = f"{base_name} ({suffix})"
+            suffix += 1
+        assigned_names.add(name)
+
+        if node is None:
+            node = {
+                "id": f"n{next_id}",
+                "labels": ("Resource",),
+                "props": {
+                    "name": name,
+                    "type": "bookmark",
+                    "url": url,
+                    "savedDate": upload_date,
+                },
+            }
+            next_id += 1
+            nodes.append(node)
+            new += 1
+        else:
+            props = node["props"]
+            existing_saved = props.get("savedDate")
+            desired = {
+                "name": name,
+                "type": "bookmark",
+                "url": url,
+                "savedDate": str(existing_saved) if existing_saved else upload_date,
+            }
+            changed = False
+            for key, value in desired.items():
+                if props.get(key) != value:
+                    props[key] = value
+                    changed = True
+            if changed:
+                updated += 1
+            else:
+                unchanged += 1
+        url_to_node[url] = node
+
+    added_interactions = 0
+    if person_id is not None:
+        new_rels = []
+        for date_time, date_str, url, _title in occurrences:
+            node = url_to_node.get(url)
+            if node is None:
+                continue
+            new_rels.append({
+                "source": person_id,
+                "type": "INTERACTION",
+                "target": node["id"],
+                "props": {"date": date_str, "dateTime": date_time, "kind": "bookmarked"},
+            })
+        preserved = [
+            r for r in relationships
+            if r.get("type") != "INTERACTION" or r.get("props", {}).get("kind") != "bookmarked"
+        ]
+        relationships[:] = new_rels + preserved
+        added_interactions = len(new_rels)
+
+    return new, updated, unchanged, added_interactions, next_id
 
 
 class EditorTab(ttk.Frame):
@@ -503,6 +722,9 @@ class EditorTab(ttk.Frame):
                 data_tab.validate_data()
             except ValueError as error:
                 self.status.set(f"Ontology applied, but existing data no longer fits it: {error}")
+        settings_tab = getattr(self.app, "settings_tab", None)
+        if settings_tab is not None:
+            settings_tab.refresh()
         return True
 
     def save(self):
@@ -559,6 +781,19 @@ class DataTab(ttk.Frame):
         self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(self.content_window, width=event.width))
         self.canvas.bind_all("<MouseWheel>", self.on_page_wheel)
 
+        self.import_frame = ttk.LabelFrame(self.content, text="Import")
+        self.import_frame.pack(fill="x", padx=8, pady=(4, 2))
+        import_rows = (
+            ("download bookmarks from Firefox and select file", self.import_bookmarks),
+            ("Download browsing history from Edge and select file", self.import_browsing_history),
+            ("import notes, pdfs, text files and word documents", self.open_notes_import),
+        )
+        for label_text, command in import_rows:
+            row = ttk.Frame(self.import_frame)
+            row.pack(fill="x", padx=6, pady=2)
+            ttk.Label(row, text=label_text).pack(side="left")
+            ttk.Button(row, text="Import", command=command).pack(side="left", padx=(8, 0))
+
         top = ttk.Frame(self.content)
         top.pack(fill="x", padx=8, pady=4)
         ttk.Label(top, text="Add:").pack(side="left")
@@ -607,8 +842,7 @@ class DataTab(ttk.Frame):
         buttons = ttk.Frame(self.content)
         buttons.pack(fill="x", padx=8, pady=4)
         ttk.Button(buttons, text="Delete selected", command=self.delete_selected).pack(side="left")
-        ttk.Button(buttons, text="Import", command=self.open_import).pack(side="left", padx=16)
-        ttk.Button(buttons, text="Load from database", command=self.load_from_database).pack(side="left")
+        ttk.Button(buttons, text="Load from database", command=self.load_from_database).pack(side="left", padx=(8, 8))
         ttk.Button(buttons, text="Save to database", command=self.save_to_database).pack(side="left")
         ttk.Label(self.content, textvariable=self.status, anchor="w").pack(fill="x", padx=8, pady=4)
 
@@ -622,6 +856,30 @@ class DataTab(ttk.Frame):
 
     def ontology(self):
         return self.app.ontology
+
+    def owner_person_node(self):
+        """Return the owner Person node from self.nodes, or None if owner is app or not loaded."""
+        owner = getattr(self.app, "owner", None) or {}
+        if owner.get("type") != "person":
+            return None
+        name = owner.get("name")
+        if not name:
+            return None
+        for node in self.nodes:
+            if "Person" in node["labels"] and node["props"].get("name") == name:
+                return node
+        return None
+
+    def owner_person_title(self):
+        node = self.owner_person_node()
+        return self.node_title(node) if node is not None else ""
+
+    def automatic_person_id(self):
+        """Person id for automatically created relationships: owner Person if set and present, else first Person."""
+        node = self.owner_person_node()
+        if node is not None:
+            return node["id"]
+        return pick_person_id(self.nodes)
 
     def has_unsaved_changes(self):
         if (self.nodes, self.relationships) != self.saved_data:
@@ -792,6 +1050,9 @@ class DataTab(ttk.Frame):
             new_is_source = rel_type.source in labels
             other_type = rel_type.target if new_is_source else rel_type.source
             matching = [self.node_title(node) for node in self.nodes if other_type in node["labels"]]
+            if other_type == "Person" and self.owner_person_title() in matching:
+                owner_title = self.owner_person_title()
+                matching = [owner_title] + [m for m in matching if m != owner_title]
             if new_is_source:
                 text = f"New {rel_type.source} -[{rel_type.name}]-> {rel_type.target}"
             else:
@@ -800,7 +1061,10 @@ class DataTab(ttk.Frame):
             row.pack(fill="x", padx=6, pady=2)
             enabled = tk.BooleanVar(value=saved.get("enabled", False))
             ttk.Checkbutton(row, text=text, variable=enabled).grid(row=0, column=0, columnspan=2, sticky="w")
-            endpoint = tk.StringVar(value=saved.get("endpoint", ""))
+            endpoint_value = saved.get("endpoint", "")
+            if not endpoint_value and other_type == "Person":
+                endpoint_value = self.owner_person_title()
+            endpoint = tk.StringVar(value=endpoint_value)
             values = dict(saved.get("values", {}))
             ttk.Label(row, text=f"Other {other_type} node").grid(row=1, column=0, sticky="w", padx=(20, 4))
             combo = ttk.Combobox(row, state="readonly" if matching else "disabled", values=matching, textvariable=endpoint, width=36)
@@ -885,7 +1149,8 @@ class DataTab(ttk.Frame):
                     return
         identifier = f"n{self.next_id}"
         self.next_id += 1
-        self.nodes.append({"id": identifier, "labels": tuple(self.selected_labels), "props": props})
+        added_labels = tuple(self.selected_labels)
+        self.nodes.append({"id": identifier, "labels": added_labels, "props": props})
         for rel_type, side, other_id, rel_props in suggested:
             if side == "source":
                 self.relationships.append({"source": identifier, "type": rel_type.name, "target": other_id, "props": rel_props})
@@ -900,6 +1165,9 @@ class DataTab(ttk.Frame):
         self.entries = {}
         self.suggestion_rows = {}
         self.on_labels_change()
+        folder = props.get("folder")
+        if "Project" in added_labels and folder:
+            self.import_project_folder_notes(folder, project_id=identifier)
 
     def save_node(self):
         node = self.editing[1]
@@ -947,8 +1215,23 @@ class DataTab(ttk.Frame):
             ):
                 self.status.set("No changes made")
                 return
+        old_name = node["props"].get("name")
         node["labels"] = labels
         node["props"] = props
+        owner = getattr(self.app, "owner", None) or {}
+        if owner.get("type") == "person" and owner.get("name") == old_name:
+            if "Person" in labels and props.get("name"):
+                owner["name"] = props["name"]
+                try:
+                    save_owner(SETTINGS_FILE, owner)
+                except OSError:
+                    pass
+            else:
+                self.app.owner = {"type": "app"}
+                try:
+                    save_owner(SETTINGS_FILE, self.app.owner)
+                except OSError:
+                    pass
         self.editing = None
         self.refresh_tree()
         self.status.set(f"Saved changes to {self.node_title(node)}")
@@ -1024,7 +1307,11 @@ class DataTab(ttk.Frame):
             )
             combo.grid(row=1, column=column * 2 + 1, padx=(0, 16), pady=2)
             if variable.get() not in matching:
-                variable.set("")
+                owner_title = self.owner_person_title()
+                if label == "Person" and not self.is_editing("relationship") and owner_title in matching:
+                    variable.set(owner_title)
+                else:
+                    variable.set("")
         if rel_type.properties:
             ttk.Label(self.rel_props_frame, text="Properties").pack(anchor="w")
             self.build_property_entries(self.rel_props_frame, rel_type.properties, self.rel_prop_values, "relationship")
@@ -1309,30 +1596,325 @@ class DataTab(ttk.Frame):
             text += " {" + ", ".join(f"{name}={format_value(value)}" for name, value in rel["props"].items()) + "}"
         return text
 
-    def open_import(self):
-        dialog = tk.Toplevel(self)
-        dialog.title("Import")
-        ttk.Label(dialog, text="Source").grid(row=0, column=0, sticky="w", padx=8, pady=4)
-        source = tk.StringVar(value="Edge browsing history (CSV)")
-        ttk.Combobox(
-            dialog, state="readonly", values=["Edge browsing history (CSV)"], textvariable=source, width=32
-        ).grid(row=0, column=1, padx=8, pady=4)
-        buttons = ttk.Frame(dialog)
-        buttons.grid(row=1, column=0, columnspan=2, sticky="w", padx=8, pady=4)
-        ttk.Button(buttons, text="Import", command=lambda: self.run_import(dialog, source.get())).pack(side="left")
-        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="left", padx=4)
-
-    def run_import(self, dialog, source):
-        dialog.destroy()
-        if source != "Edge browsing history (CSV)":
-            return
-        path = filedialog.askopenfilename(filetypes=[("CSV", "*.csv"), ("All files", "*.*")])
+    def import_browsing_history(self):
+        path = filedialog.askopenfilename(
+            title="Select Edge browsing history CSV",
+            filetypes=[("CSV", "*.csv"), ("All files", "*.*")],
+        )
         if not path:
             return
         try:
             self.import_history(path)
         except (OSError, ValueError, csv.Error) as error:
-            messagebox.showerror("Import", f"Could not import {Path(path).name}: {error}")
+            messagebox.showerror("Import browsing history", f"Could not import {Path(path).name}: {error}")
+
+    def import_bookmarks(self):
+        path = filedialog.askopenfilename(
+            title="Select Firefox bookmarks JSON backup",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            self.import_bookmark_json(path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Import bookmarks", f"Could not import {Path(path).name}: {error}")
+
+    def import_bookmark_json(self, path):
+        bookmarks_by_url, occurrences = parse_firefox_bookmarks(path)
+        loaded_db = False
+        if not self.nodes and not self.relationships and DATABASE_FILE.exists():
+            try:
+                self.read_database()
+            except (ValueError, sqlite3.Error, OSError) as error:
+                self.status.set(f"Not imported: could not load {DATABASE_FILE.name} first ({error})")
+                return
+            loaded_db = True
+        person_id = self.automatic_person_id()
+        new, updated, unchanged, interactions, self.next_id = merge_firefox_bookmarks(
+            self.nodes,
+            self.relationships,
+            bookmarks_by_url,
+            occurrences,
+            self.next_id,
+            person_id=person_id,
+        )
+        if self.editing is not None or self.entries:
+            self.cancel_editing()
+        self.refresh_tree()
+        prefix = f"Loaded {DATABASE_FILE.name} into the empty Data tab first. " if loaded_db else ""
+        person_note = "" if person_id is not None else " No Person node found, so no INTERACTION relationships were created."
+        self.status.set(
+            f"{prefix}Imported {len(occurrences)} bookmarks ({len(bookmarks_by_url)} unique bookmarked URLs): "
+            f"{new} new resources, {updated} updated, {unchanged} unchanged (type='bookmark'), "
+            f"{interactions} INTERACTION relationships (kind='bookmarked') created.{person_note} "
+            "Use Save to database to keep them."
+        )
+
+    def open_notes_import(self):
+        selection = self.ask_note_sources()
+        if not selection or not selection[0]:
+            return
+        paths, recursive, project_id = selection
+        try:
+            self.import_notes(paths, recursive=recursive, project_id=project_id)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Import notes", f"Could not import notes: {error}")
+
+    def project_choices_for_import(self):
+        """Project nodes for the import dialog dropdown, reading the database if the tab is empty."""
+        projects = [n for n in self.nodes if "Project" in n["labels"]]
+        if not projects and not self.nodes and DATABASE_FILE.exists():
+            try:
+                db_nodes, _ = load_graph(DATABASE_FILE, self.ontology())
+                projects = [n for n in db_nodes if "Project" in n["labels"]]
+            except (ValueError, sqlite3.Error, OSError):
+                pass
+        return projects
+
+    def ask_note_sources(self):
+        """Ask for note files or a folder to import. Return (paths, recursive, project_id) or None.
+
+        project_id is set only when the user opts into HAS links to a chosen Project.
+        """
+        dialog = tk.Toplevel(self)
+        dialog.title("Import local notes")
+        dialog.transient(self.winfo_toplevel())
+        chosen = {"selection": None}
+        recursive = tk.BooleanVar(value=True)
+        link_has = tk.BooleanVar(value=False)
+        project_var = tk.StringVar(value="")
+
+        projects = self.project_choices_for_import()
+        display_to_id = {}
+        project_values = []
+        for node in projects:
+            name = str(node["props"].get("name") or node["id"])
+            display = f"{node['id']}: {name}"
+            display_to_id[display] = node["id"]
+            project_values.append(display)
+        if project_values:
+            project_var.set(project_values[0])
+
+        ttk.Label(
+            dialog,
+            text="Import local .txt, .md, .docx and .pdf files as Resources with type='notes'.\n"
+            "Choose individual files or a whole folder to scan. Notes get savedDate = today's upload\n"
+            "date (kept on re-import) and a last-modified INTERACTION from a Person node.",
+            wraplength=480,
+            justify="left",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(10, 4))
+        ttk.Checkbutton(
+            dialog, text="Include subfolders (when choosing a folder)", variable=recursive
+        ).grid(row=1, column=0, columnspan=3, sticky="w", padx=10, pady=2)
+
+        link_check = ttk.Checkbutton(
+            dialog, text="Add HAS relationships from a Project to the imported notes", variable=link_has
+        )
+        link_check.grid(row=2, column=0, columnspan=3, sticky="w", padx=10, pady=2)
+
+        picker_frame = ttk.Frame(dialog)
+        picker_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=24, pady=(0, 4))
+        ttk.Label(picker_frame, text="Project:").pack(side="left")
+        project_box = ttk.Combobox(
+            picker_frame,
+            state="readonly",
+            values=project_values,
+            textvariable=project_var,
+            width=42,
+        )
+        project_box.pack(side="left", padx=(6, 0))
+
+        def sync_link_state():
+            enabled = link_has.get() and bool(projects)
+            project_box.configure(state="readonly" if enabled else "disabled")
+
+        if not projects:
+            link_check.configure(state="disabled")
+            project_var.set("")
+        sync_link_state()
+        link_check.configure(command=sync_link_state)
+
+        filetypes = [
+            ("Note files", "*.txt *.md *.docx *.pdf"),
+            ("Text files", "*.txt"),
+            ("Markdown files", "*.md"),
+            ("Word documents", "*.docx"),
+            ("PDF files", "*.pdf"),
+            ("All files", "*.*"),
+        ]
+
+        def finish(selection):
+            chosen["selection"] = selection
+            dialog.destroy()
+
+        def selected_project_id():
+            if not link_has.get():
+                return None
+            project_id = display_to_id.get(project_var.get())
+            if project_id is None:
+                messagebox.showwarning(
+                    "Import notes",
+                    "Choose a Project for the HAS relationships, or untick the HAS option.",
+                    parent=dialog,
+                )
+            return project_id
+
+        def choose_files():
+            project_id = selected_project_id()
+            if link_has.get() and project_id is None:
+                return
+            paths = filedialog.askopenfilenames(
+                parent=dialog, title="Select note files", filetypes=filetypes
+            )
+            if paths:
+                finish((list(paths), recursive.get(), project_id))
+
+        def choose_folder():
+            project_id = selected_project_id()
+            if link_has.get() and project_id is None:
+                return
+            folder = filedialog.askdirectory(parent=dialog, title="Select folder containing notes")
+            if folder:
+                finish(([folder], recursive.get(), project_id))
+
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=4, column=0, columnspan=3, sticky="w", padx=10, pady=10)
+        ttk.Button(buttons, text="Choose files...", command=choose_files).pack(side="left")
+        ttk.Button(buttons, text="Choose folder...", command=choose_folder).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Cancel", command=lambda: finish(None)).pack(side="left")
+
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
+        self.wait_window(dialog)
+        return chosen["selection"]
+
+    def note_relationship_status(self, info, person_id):
+        if person_id is None:
+            mod_text = " No Person node found, so last-modified INTERACTIONs were skipped."
+        else:
+            mod_text = (
+                f" Last-modified INTERACTIONs: {info['mod_added']} created, "
+                f"{info['mod_updated']} updated."
+            )
+        return mod_text
+
+    def import_notes(self, paths, recursive=True, project_id=None):
+        files = collect_note_files(paths, recursive=recursive)
+        if not files:
+            self.status.set("No .txt, .md, .docx or .pdf files found in the selection.")
+            messagebox.showinfo("Import notes", self.status.get())
+            return
+        loaded_db = False
+        if not self.nodes and not self.relationships and DATABASE_FILE.exists():
+            try:
+                self.read_database()
+            except (ValueError, sqlite3.Error, OSError) as error:
+                self.status.set(f"Not imported: could not load {DATABASE_FILE.name} first ({error})")
+                return
+            loaded_db = True
+        if project_id is not None:
+            project_node = self.node_by_id(project_id)
+            if project_node is None or "Project" not in project_node["labels"]:
+                raise ValueError(f"Project node '{project_id}' was not found in the Data tab")
+        person_id = self.automatic_person_id()
+        new, updated, unchanged, self.next_id, errors, info = merge_note_files(
+            self.nodes,
+            files,
+            self.next_id,
+            self.ontology(),
+            relationships=self.relationships,
+            person_id=person_id,
+            project_ids=[project_id] if project_id else None,
+        )
+        if self.editing is not None or self.entries:
+            self.cancel_editing()
+        self.refresh_tree()
+        prefix = f"Loaded {DATABASE_FILE.name} into the empty Data tab first. " if loaded_db else ""
+        file_word = "file" if len(files) == 1 else "files"
+        error_word = "file" if len(errors) == 1 else "files"
+        error_note = (
+            f" {len(errors)} {error_word} had no readable text (imported metadata only)." if errors else ""
+        )
+        has_note = f" Added {info['has_added']} HAS relationship(s) to the Project." if project_id else ""
+        self.status.set(
+            f"{prefix}Imported {len(files)} note {file_word}: {new} new resources, {updated} updated, "
+            f"{unchanged} unchanged (type='notes').{self.note_relationship_status(info, person_id)}"
+            f"{has_note}{error_note} Use Save to database to keep them."
+        )
+        if errors:
+            shown = "\n".join(f"- {name}: {reason}" for name, reason in errors[:15])
+            if len(errors) > 15:
+                shown += f"\n... and {len(errors) - 15} more"
+            messagebox.showwarning(
+                "Import notes",
+                "These files were imported with their file details, but their text could not be read:\n\n" + shown,
+            )
+
+    def import_project_folder_notes(self, folder, project_id=None):
+        """Auto-import note files from a Project's folder and link them with HAS when the Project is added."""
+        folder_text = str(folder).strip().strip('"')
+        folder_path = Path(folder_text).expanduser()
+        if not folder_path.is_dir():
+            self.status.set(f"{self.status.get()} Folder '{folder}' was not found, so no notes were imported.")
+            messagebox.showwarning(
+                "Project folder",
+                f"Folder '{folder}' does not exist or is not a folder.\n\n"
+                "The Project node was added, but no notes were imported.",
+            )
+            return
+        try:
+            files = collect_note_files([folder_path], recursive=True)
+        except OSError as error:
+            self.status.set(f"{self.status.get()} Could not scan folder '{folder}': {error}")
+            messagebox.showerror("Import notes", f"Could not scan folder '{folder}': {error}")
+            return
+        if not files:
+            self.status.set(f"{self.status.get()} No note files found in folder '{folder}'.")
+            messagebox.showinfo(
+                "Project folder",
+                f"No .txt, .md, .docx or .pdf files were found in\n{folder_path}\n\n"
+                "The Project node was added.",
+            )
+            return
+        person_id = self.automatic_person_id()
+        try:
+            new, updated, unchanged, self.next_id, errors, info = merge_note_files(
+                self.nodes,
+                files,
+                self.next_id,
+                self.ontology(),
+                relationships=self.relationships,
+                person_id=person_id,
+                project_ids=[project_id] if project_id else None,
+            )
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Import notes", f"Could not import notes from '{folder}': {error}")
+            return
+        self.refresh_tree()
+        file_word = "file" if len(files) == 1 else "files"
+        summary = (
+            f"{self.status.get()} Auto-imported {len(files)} note {file_word} from its folder "
+            f"(including subfolders): {new} new resources, {updated} updated, {unchanged} unchanged (type='notes')."
+            f"{self.note_relationship_status(info, person_id)}"
+            f" Added {info['has_added']} HAS relationship(s) from this Project."
+        )
+        if errors:
+            summary += f" {len(errors)} had no readable text."
+        summary += " Use Save to database to keep them."
+        self.status.set(summary)
+        if errors:
+            shown = "\n".join(f"- {name}: {reason}" for name, reason in errors[:15])
+            if len(errors) > 15:
+                shown += f"\n... and {len(errors) - 15} more"
+            messagebox.showwarning(
+                "Import notes",
+                "Some files from the project folder were imported with their file details, but their text could not be read:\n\n"
+                + shown,
+            )
 
     def import_history(self, path):
         visits_by_name, occurrences = parse_history_csv(path)
@@ -1344,7 +1926,7 @@ class DataTab(ttk.Frame):
                 self.status.set(f"Not imported: could not load {DATABASE_FILE.name} first ({error})")
                 return
             loaded_db = True
-        person_id = pick_person_id(self.nodes)
+        person_id = self.automatic_person_id()
         new, updated, interactions, self.next_id = merge_history_visits(
             self.nodes, self.relationships, visits_by_name, occurrences, self.next_id, person_id
         )
@@ -1393,24 +1975,247 @@ class DataTab(ttk.Frame):
         self.cancel_editing()
 
 
+class SettingsTab(ttk.Frame):
+    """Choose the owner (primary user) Person, or the app default, used for relationships."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.status = tk.StringVar(value="")
+        self.current_owner_text = tk.StringVar(value="")
+        self.existing_var = tk.StringVar(value="")
+        self.existing_map = {}
+        self.new_person_entries = {}
+
+        header = ttk.Frame(self)
+        header.pack(fill="x", padx=12, pady=(12, 4))
+        ttk.Label(header, text="Owner (primary user)", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="When a Person is the owner, that Person is used as the Person in all relationships created automatically "
+            "by imports (browsing history visits, Firefox bookmarked edges, note last-modified edges) and pre-selected for "
+            "Person in suggested relationships and new relationship forms.\n"
+            "Setting the owner to App uses the app default (the first Person node in the graph for automatic relationships).",
+            wraplength=900,
+            justify="left",
+        ).pack(anchor="w", pady=(4, 4))
+        ttk.Label(header, textvariable=self.current_owner_text, font=("Segoe UI", 10, "bold"), wraplength=900, justify="left").pack(anchor="w", pady=(2, 4))
+        self.set_app_button = ttk.Button(header, text="Set owner to App (default)", command=self.set_app_owner)
+        self.set_app_button.pack(anchor="w", pady=(2, 4))
+
+        existing_box = ttk.LabelFrame(self, text="Set an existing Person as owner (primary user)", padding=8)
+        existing_box.pack(fill="x", padx=12, pady=6)
+        ttk.Label(existing_box, text="Existing Person:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.existing_combo = ttk.Combobox(
+            existing_box, textvariable=self.existing_var, state="readonly", width=52
+        )
+        self.existing_combo.grid(row=0, column=1, sticky="w")
+        self.set_existing_button = ttk.Button(existing_box, text="Set as owner", command=self.set_existing_owner)
+        self.set_existing_button.grid(row=0, column=2, sticky="w", padx=(10, 4))
+        ttk.Button(existing_box, text="Refresh list", command=self.refresh).grid(row=0, column=3, sticky="w")
+
+        new_box = ttk.LabelFrame(self, text="Create a new Person and set them as owner at the same time", padding=8)
+        new_box.pack(fill="x", padx=12, pady=6)
+        self.new_person_frame = ttk.Frame(new_box)
+        self.new_person_frame.pack(anchor="w", fill="x")
+        self.person_props_signature = None
+        self.new_person_entries = {}
+        self.build_new_person_form()
+        self.create_person_button = ttk.Button(
+            new_box, text="Create Person and set as owner", command=self.create_person_owner
+        )
+        self.create_person_button.pack(anchor="w", pady=(8, 2))
+
+        ttk.Label(self, textvariable=self.status, anchor="w", wraplength=920, justify="left").pack(fill="x", padx=12, pady=8)
+        self.refresh()
+
+    def build_new_person_form(self):
+        try:
+            person_props = self.app.ontology.node_type("Person").properties
+        except KeyError:
+            person_props = (PropertyDef("name", required=True),)
+        self.person_props_signature = tuple((p.name, p.type, p.required) for p in person_props)
+        for child in self.new_person_frame.winfo_children():
+            child.destroy()
+        self.new_person_entries = self.app.data_tab.make_property_entries(
+            self.new_person_frame, person_props, {}
+        )
+
+    def persist_owner(self):
+        try:
+            save_owner(SETTINGS_FILE, self.app.owner)
+            return ""
+        except OSError as error:
+            return f" (Warning: could not save settings file: {error})"
+
+    def person_candidates(self):
+        """Person nodes to offer in the existing-Person dropdown (Data tab, or database if Data tab is empty)."""
+        dt = self.app.data_tab
+        if dt.nodes:
+            return [n for n in dt.nodes if "Person" in n["labels"]]
+        if DATABASE_FILE.exists():
+            try:
+                return load_persons(DATABASE_FILE, dt.ontology())
+            except (ValueError, sqlite3.Error, OSError):
+                return []
+        return []
+
+    def ensure_person_loaded(self, name):
+        """Return the owner Person node in DataTab.nodes, loading graph.db first if DataTab is empty."""
+        dt = self.app.data_tab
+        found = next(
+            (n for n in dt.nodes if "Person" in n["labels"] and n["props"].get("name") == name), None
+        )
+        if found is None and not dt.nodes and DATABASE_FILE.exists():
+            try:
+                dt.read_database()
+            except (ValueError, sqlite3.Error, OSError):
+                return None
+            dt.refresh_tree()
+            if dt.editing is not None or dt.entries:
+                dt.cancel_editing()
+            found = next(
+                (n for n in dt.nodes if "Person" in n["labels"] and n["props"].get("name") == name), None
+            )
+        return found
+
+    def apply_owner_to_data_tab(self):
+        dt = self.app.data_tab
+        dt.refresh_suggestions()
+        if dt.kind.get() == "relationship" and dt.editing is None:
+            dt.on_rel_change()
+
+    def set_existing_owner(self):
+        chosen = self.existing_map.get(self.existing_var.get())
+        if chosen is None:
+            self.status.set("Select an existing Person from the dropdown to set as owner.")
+            return
+        name = str(chosen["props"].get("name") or "").strip()
+        node = self.ensure_person_loaded(name)
+        if node is None:
+            self.status.set(f"Person '{name}' could not be found in the Data tab or {DATABASE_FILE.name}.")
+            return
+        self.app.owner = {"type": "person", "name": node["props"]["name"]}
+        warn = self.persist_owner()
+        self.apply_owner_to_data_tab()
+        self.refresh()
+        self.existing_var.set(self.app.data_tab.node_title(node))
+        msg = f"Set {node['props']['name']} as owner (primary user)."
+        self.status.set(msg + " Used for automatically created relationships and pre-selected in suggestions." + warn)
+        self.app.data_tab.status.set(msg)
+
+    def set_app_owner(self):
+        self.app.owner = {"type": "app"}
+        warn = self.persist_owner()
+        self.app.data_tab.refresh_suggestions()
+        self.apply_owner_to_data_tab()
+        self.refresh()
+        self.status.set("Owner set to App (default). Automatic relationships use the first Person node in the graph." + warn)
+        self.app.data_tab.status.set("Owner set to App (default).")
+
+    def create_person_owner(self):
+        dt = self.app.data_tab
+        try:
+            props = {}
+            for name, (variable, prop) in self.new_person_entries.items():
+                text = variable.get().strip()
+                if not text:
+                    if prop.required:
+                        raise ValueError(f"'{name}' is required")
+                    continue
+                props[name] = parse_value(text, prop)
+        except ValueError as error:
+            self.status.set(f"Person not created: {error}")
+            return
+
+        existing_names = {
+            str(n["props"].get("name") or "") for n in self.person_candidates()
+        } | {
+            str(n["props"].get("name") or "") for n in dt.nodes if "Person" in n["labels"]
+        }
+        if str(props["name"]) in existing_names:
+            self.status.set(
+                f"A Person named '{props['name']}' already exists. Select them under "
+                "'Set an existing Person as owner' above instead."
+            )
+            return
+
+        identifier = f"n{dt.next_id}"
+        dt.next_id += 1
+        node = {"id": identifier, "labels": ("Person",), "props": props}
+        dt.nodes.append(node)
+        self.app.owner = {"type": "person", "name": props["name"]}
+        warn = self.persist_owner()
+
+        dt.refresh_tree()
+        self.apply_owner_to_data_tab()
+        for variable, _prop in self.new_person_entries.values():
+            variable.set("")
+        self.refresh()
+        self.existing_var.set(dt.node_title(node))
+        msg = (
+            f"Created Person '{props['name']}' ({identifier}) and set as owner. "
+            f"Use Save to database in the Data tab to keep this new Person in {DATABASE_FILE.name}." + warn
+        )
+        self.status.set(msg)
+        dt.status.set(msg)
+
+    def refresh(self):
+        try:
+            current_props = self.app.ontology.node_type("Person").properties
+        except KeyError:
+            current_props = (PropertyDef("name", required=True),)
+        signature = tuple((p.name, p.type, p.required) for p in current_props)
+        if signature != self.person_props_signature:
+            self.build_new_person_form()
+        candidates = self.person_candidates()
+        dt = self.app.data_tab
+        previous = self.existing_var.get()
+        self.existing_map = {dt.node_title(n): n for n in candidates}
+        values = list(self.existing_map)
+        self.existing_combo.configure(values=values, state="readonly" if values else "disabled")
+
+        owner = getattr(self.app, "owner", None) or {"type": "app"}
+        if owner.get("type") == "person":
+            name = owner.get("name")
+            current_owner_titles = [
+                dt.node_title(n) for n in candidates if n["props"].get("name") == name
+            ]
+            in_dt = self.app.data_tab.owner_person_node() is not None
+            location_note = "" if in_dt else " (load from database in the Data tab or import first)"
+            self.current_owner_text.set(f"Current owner: {name} (Person, primary user){location_note}")
+            if previous not in self.existing_map:
+                self.existing_var.set(current_owner_titles[0] if current_owner_titles else "")
+        else:
+            self.current_owner_text.set("Current owner: App (default — first Person in the graph for automatic relationships)")
+            if previous not in self.existing_map:
+                self.existing_var.set(values[0] if values else "")
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Ontology editor")
         self.geometry("1000x680")
         self.ontology = Ontology(NODE_TYPES, RELATIONSHIP_TYPES)
+        self.owner = load_owner(SETTINGS_FILE)
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
         self.editor_tab = EditorTab(self.notebook, self)
         self.data_tab = DataTab(self.notebook, self)
+        self.settings_tab = SettingsTab(self.notebook, self)
         self.notebook.add(self.editor_tab, text="Ontology")
         self.notebook.add(self.data_tab, text="Data")
+        self.notebook.add(self.settings_tab, text="Settings")
         self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_change)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def on_tab_change(self, event=None):
-        if self.notebook.select() == str(self.data_tab):
+        selected = self.notebook.select()
+        if selected == str(self.data_tab):
             self.data_tab.build_form()
+        elif selected == str(self.settings_tab):
+            self.settings_tab.refresh()
 
     def on_close(self):
         unsaved = []
