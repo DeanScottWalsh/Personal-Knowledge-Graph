@@ -136,7 +136,10 @@ class RelationshipType:
 
 NODE_TYPES: tuple[NodeType, ...] = (
     NodeType("Project", (PropertyDef("name", required=True), PropertyDef("folder"))),
-    NodeType("Question", (PropertyDef("is", required=True),)),
+    NodeType("Question", (
+        PropertyDef("is", required=True),
+        PropertyDef("promptType", choices=("prompt", "system", "user")),
+    )),
     NodeType("Activity", (PropertyDef("name", required=True),)),
     NodeType("Topic", (
         PropertyDef("name", required=True),

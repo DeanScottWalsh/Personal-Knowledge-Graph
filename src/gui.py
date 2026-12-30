@@ -25,6 +25,7 @@ from ontology import (
 )
 from storage import load_graph, load_persons, save_graph
 from notes_import import collect_note_files, merge_note_files
+import takeout_import
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_FILE = DATA_DIR / "ontology.json"
@@ -976,6 +977,254 @@ class SuggestionPanel:
         return found
 
 
+class TakeoutPreviewDialog(tk.Toplevel):
+    """Phase 0 dry-run preview for a Google Takeout ZIP archive."""
+
+    def __init__(self, app, data_tab, archive_path):
+        super().__init__(data_tab)
+        self.app = app
+        self.data_tab = data_tab
+        self.title("Google Takeout preview (dry run)")
+        self.geometry("900x640")
+        self.minsize(760, 520)
+        try:
+            self.transient(app.winfo_toplevel())
+        except tk.TclError:
+            pass
+        self.archive_path = str(archive_path)
+        self.last_report = None
+        self.last_text = ""
+        self.last_import = None
+        self._preview_signature = None
+        self.category_vars = {}
+        self.option_vars = {}
+
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        file_row = ttk.Frame(outer)
+        file_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(file_row, text="Takeout ZIP archive:").pack(side="left")
+        self.path_var = tk.StringVar(value=self.archive_path)
+        self.path_entry = ttk.Entry(file_row, textvariable=self.path_var, width=70)
+        self.path_entry.pack(side="left", fill="x", expand=True, padx=6)
+        self.path_entry.bind("<Return>", lambda event: self.run_preview())
+        self.browse_button = ttk.Button(file_row, text="Browse...", command=self.browse_archive)
+        self.browse_button.pack(side="left")
+
+        cats_box = ttk.LabelFrame(outer, text="Categories to preview", padding=6)
+        cats_box.pack(fill="x", pady=(0, 6))
+        for index, (key, label, phase) in enumerate(takeout_import.CATEGORY_SPECS):
+            var = tk.BooleanVar(value=key in takeout_import.DEFAULT_CATEGORIES)
+            self.category_vars[key] = var
+            checkbutton = ttk.Checkbutton(cats_box, text=f"Phase {phase} - {label}", variable=var)
+            checkbutton.grid(row=index % 5, column=index // 5, sticky="w", padx=(0, 12), pady=1)
+
+        opts_box = ttk.LabelFrame(outer, text="Limits for aggregated categories", padding=6)
+        opts_box.pack(fill="x", pady=(0, 6))
+        for column, key in enumerate(("youtube_channels", "youtube_videos", "search_keywords")):
+            ttk.Label(opts_box, text=takeout_import.OPTION_LABELS[key] + ":").grid(
+                row=0, column=column * 2, sticky="w", padx=(0 if column == 0 else 12, 2)
+            )
+            var = tk.StringVar(value=str(takeout_import.DEFAULT_OPTIONS[key]))
+            self.option_vars[key] = var
+            ttk.Entry(opts_box, textvariable=var, width=6).grid(row=0, column=column * 2 + 1, sticky="w")
+
+        action_row = ttk.Frame(outer)
+        action_row.pack(fill="x", pady=(0, 6))
+        self.preview_button = ttk.Button(action_row, text="Preview selected (dry run)", command=self.run_preview)
+        self.preview_button.pack(side="left")
+        self.import_button = ttk.Button(
+            action_row, text="Import Phase 1 selected", command=self.import_selected, state="disabled"
+        )
+        self.import_button.pack(side="left", padx=(6, 0))
+        ttk.Label(
+            action_row,
+            text="Preview is read-only; Import Phase 1 adds selected Phase 1 categories to the Data tab only.",
+            foreground="#555555",
+        ).pack(side="left", padx=10)
+        self.close_button = ttk.Button(action_row, text="Close", command=self.close)
+        self.close_button.pack(side="right")
+
+        report_frame = ttk.Frame(outer)
+        report_frame.pack(fill="both", expand=True)
+        self.report_text = tk.Text(report_frame, wrap="word", height=20, state="disabled")
+        scrollbar = ttk.Scrollbar(report_frame, orient="vertical", command=self.report_text.yview)
+        self.report_text.configure(yscrollcommand=scrollbar.set)
+        self.report_text.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.set_report("Select categories and click 'Preview selected (dry run)' - no data is saved.")
+        self.run_preview()
+
+    def set_report(self, text):
+        self.report_text.configure(state="normal")
+        self.report_text.delete("1.0", "end")
+        self.report_text.insert("1.0", text)
+        self.report_text.configure(state="disabled")
+
+    def selected_categories(self):
+        return [key for key, _label, _phase in takeout_import.CATEGORY_SPECS if self.category_vars[key].get()]
+
+    def read_options(self):
+        return takeout_import.normalize_options({key: variable.get() for key, variable in self.option_vars.items()})
+
+    def browse_archive(self):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Select Google Takeout ZIP archive",
+            filetypes=[("ZIP archive", "*.zip"), ("All files", "*.*")],
+        )
+        if path:
+            self.path_var.set(path)
+            self.run_preview()
+
+    def current_signature(self):
+        return (
+            self.path_var.get().strip(),
+            tuple(self.selected_categories()),
+            tuple((key, self.option_vars[key].get().strip()) for key in sorted(self.option_vars)),
+        )
+
+    def run_preview(self):
+        """Parse the archive and show a dry-run report. Never writes data."""
+        path = self.path_var.get().strip()
+        self.archive_path = path
+        categories = self.selected_categories()
+        self.import_button.configure(state="disabled")
+        if not categories:
+            self.last_report = None
+            self._preview_signature = None
+            self.last_text = "Select at least one category to preview."
+            self.set_report(self.last_text)
+            return
+        try:
+            options = self.read_options()
+            report = takeout_import.preview_archive(
+                path,
+                categories=categories,
+                options=options,
+                existing_nodes=self.data_tab.nodes,
+                existing_ontology=self.data_tab.ontology(),
+            )
+        except Exception as error:
+            self.last_report = None
+            self._preview_signature = None
+            self.last_text = f"Preview failed:\n{error}"
+            self.set_report(self.last_text)
+            self.data_tab.status.set(f"Takeout preview failed: {error}")
+            return
+        self.last_report = report
+        self._preview_signature = self.current_signature()
+        self.last_text = takeout_import.format_preview(report)
+        self.set_report(self.last_text)
+        if any(key in takeout_import.DEFAULT_CATEGORIES for key in categories):
+            self.import_button.configure(state="normal")
+        self.data_tab.status.set(
+            f"Takeout dry-run preview: {report['totals']['nodes']} candidate nodes, "
+            f"{report['totals']['relationships']} relationships, {report['totals']['duplicates']} duplicates skipped "
+            "(nothing saved)."
+        )
+
+    def format_import_result(self, result):
+        lines = [
+            "GOOGLE TAKEOUT PHASE 1 IMPORT COMPLETE",
+            "",
+            result["status"],
+            "",
+            f"New nodes: {result['nodes_created']}; new relationships: {result['relationships_created']}; "
+            f"duplicates skipped: {result['duplicates_skipped']}",
+        ]
+        for key, stats in result.get("categories", {}).items():
+            lines.append(f"- {takeout_import.CATEGORY_LABELS.get(key, key)}: {stats}")
+        if result.get("ontology_updated"):
+            lines.append("Ontology: added Resource.type choice 'book' and saved it to the ontology file.")
+        if result.get("negatives_saved"):
+            lines.append(f"Saved {result['negatives_saved']} negative preference(s) to settings.")
+        if result.get("skipped_categories"):
+            lines.append(
+                "Skipped later-phase categories: "
+                + ", ".join(takeout_import.CATEGORY_LABELS.get(k, k) for k in result["skipped_categories"])
+            )
+        for warning in result.get("warnings", []):
+            lines.append(f"Warning: {warning}")
+        lines.append("")
+        lines.append("The imported items are in the Data tab (not saved to the database yet). Use Save to database to keep them.")
+        return "\n".join(lines)
+
+    def import_selected(self):
+        """Run the Phase 1 import for selected Phase 1 categories after confirmation."""
+        categories = self.selected_categories()
+        phase1 = [key for key in categories if key in takeout_import.DEFAULT_CATEGORIES]
+        if not phase1:
+            messagebox.showinfo(
+                "Import Google Takeout",
+                "Phase 1 imports only: NotebookLM, Keep notes, Saved lists/Discover likes and Play Books. "
+                "Select at least one of these categories.",
+                parent=self,
+            )
+            return
+        if self.last_report is None or self._preview_signature != self.current_signature():
+            self.run_preview()
+        if self.last_report is None:
+            return
+        skipped = [key for key in categories if key not in phase1]
+        phase1_results = [r for r in self.last_report["categories"] if r["key"] in phase1]
+        node_total = sum(sum(r["nodes"].values()) for r in phase1_results)
+        rel_total = sum(sum(r["relationships"].values()) for r in phase1_results)
+        dup_total = sum(r["duplicates"] for r in phase1_results)
+        lines = [
+            f"Import Phase 1 data from {Path(self.path_var.get().strip()).name} into the Data tab?",
+            "",
+        ]
+        for key in phase1:
+            result = next((r for r in phase1_results if r["key"] == key), None)
+            if result is not None:
+                lines.append(
+                    f"- {result['label']}: {sum(result['nodes'].values())} candidate nodes, "
+                    f"{sum(result['relationships'].values())} relationships"
+                )
+        lines.append("")
+        lines.append(
+            f"Estimated new: {node_total} nodes, {rel_total} relationships; {dup_total} duplicates skipped."
+        )
+        if "books" in phase1 or "notebooklm" in phase1:
+            lines.append(
+                "Approved ontology changes (only if not already present): Resource.type choices 'book'/'chat' "
+                "and Question.promptType."
+            )
+        if skipped:
+            lines.append(
+                "Later-phase categories are preview-only for now and will be skipped: "
+                + ", ".join(takeout_import.CATEGORY_LABELS[key] for key in skipped)
+            )
+        lines.append("Data is added to the Data tab; click Save to database to keep it.")
+        if not messagebox.askyesno("Import Google Takeout (Phase 1)", "\n".join(lines), parent=self):
+            self.data_tab.status.set("Takeout import cancelled.")
+            return
+        try:
+            result = self.data_tab.import_takeout_archive(
+                self.path_var.get().strip(), categories=phase1, options=self.read_options()
+            )
+        except Exception as error:
+            self.last_import = None
+            self.last_text = f"Import failed:\n{error}"
+            self.set_report(self.last_text)
+            self.data_tab.status.set(f"Takeout import failed: {error}")
+            self.import_button.configure(state="disabled")
+            return
+        self.last_import = result
+        self.last_text = self.format_import_result(result)
+        self.set_report(self.last_text)
+        self.import_button.configure(state="disabled")
+
+    def close(self):
+        if getattr(self.data_tab, "takeout_dialog", None) is self:
+            self.data_tab.takeout_dialog = None
+        self.destroy()
+
+
 class DataTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -1021,6 +1270,7 @@ class DataTab(ttk.Frame):
             ("download bookmarks from Firefox and select file", self.import_bookmarks),
             ("Download browsing history from Edge and select file", self.import_browsing_history),
             ("import notes, pdfs, text files and word documents", self.open_notes_import),
+            ("import Google Takeout and preview useful data", self.open_takeout_import),
         )
         for label_text, command in import_rows:
             row = ttk.Frame(self.import_frame)
@@ -2297,6 +2547,386 @@ class DataTab(ttk.Frame):
             self.import_notes(paths, recursive=recursive, project_id=project_id)
         except (OSError, ValueError) as error:
             messagebox.showerror("Import notes", f"Could not import notes: {error}")
+
+    def open_takeout_import(self):
+        path = filedialog.askopenfilename(
+            title="Select Google Takeout ZIP archive",
+            filetypes=[("ZIP archive", "*.zip"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        self.open_takeout_preview_dialog(path)
+
+    def open_takeout_preview_dialog(self, archive_path):
+        if getattr(self, "takeout_dialog", None) is not None:
+            try:
+                if self.takeout_dialog.winfo_exists():
+                    self.takeout_dialog.close()
+            except tk.TclError:
+                pass
+        self.takeout_dialog = TakeoutPreviewDialog(self.app, self, archive_path)
+        return self.takeout_dialog
+
+    def ensure_ontology_resource_type_choice(self, choice):
+        """Add a Resource.type choice if missing, saving the updated ontology file.
+
+        Returns True when the ontology was changed. Existing ontology content is preserved.
+        """
+        ontology = self.ontology()
+        try:
+            resource = ontology.node_type("Resource")
+        except KeyError:
+            raise ValueError("The current ontology has no Resource node type")
+        try:
+            type_prop = next(prop for prop in resource.properties if prop.name == "type")
+        except StopIteration:
+            raise ValueError("The current ontology Resource node type has no 'type' property")
+        if choice in type_prop.choices:
+            return False
+        if not type_prop.choices:
+            # An empty choice list means unrestricted text: the choice is already allowed.
+            return False
+        new_prop = PropertyDef(
+            type_prop.name, type_prop.type, type_prop.required,
+            type_prop.low, type_prop.high, type_prop.unit,
+            tuple(type_prop.choices) + (choice,),
+        )
+        new_props = tuple(new_prop if prop.name == "type" else prop for prop in resource.properties)
+        new_resource = NodeType(resource.name, new_props)
+        new_node_types = tuple(new_resource if nt.name == "Resource" else nt for nt in ontology.node_types)
+        new_ontology = Ontology(new_node_types, ontology.relationship_types)
+        new_ontology.validate()
+        save_file(new_ontology, DATA_FILE)
+        self.app.ontology = new_ontology
+        editor = getattr(self.app, "editor_tab", None)
+        if editor is not None:
+            editor.show(new_ontology)
+            editor.saved_text = editor.editor_text()
+        settings_tab = getattr(self.app, "settings_tab", None)
+        if settings_tab is not None:
+            settings_tab.refresh()
+        return True
+
+    def import_takeout_archive(self, archive_path, categories=None, options=None):
+        """Import Phase 1 Google Takeout categories into the Data tab (not saved to DB yet)."""
+        phase1_keys = tuple(key for key, _label, phase in takeout_import.CATEGORY_SPECS if phase == 1)
+        requested = list(categories) if categories is not None else list(phase1_keys)
+        selected = [key for key in requested if key in phase1_keys]
+        skipped_later = [key for key in requested if key in takeout_import.CATEGORY_LABELS and key not in phase1_keys]
+        if not selected:
+            raise ValueError(
+                "Select at least one Phase 1 category (NotebookLM, Keep notes, Saved/Discover, Play Books)"
+            )
+        payload = takeout_import.phase1_payload(archive_path, selected)
+        today = date.today().isoformat()
+        ontology_updated = False
+        if "books" in selected and payload.get("books"):
+            ontology_updated = self.ensure_ontology_resource_type_choice("book") or ontology_updated
+        needs_chat_choice = any(
+            question.get("response")
+            for notebook in payload.get("notebooklm", {}).get("notebooks", [])
+            for question in notebook.get("questions", [])
+            if isinstance(question, dict)
+        )
+        if needs_chat_choice:
+            ontology_updated = self.ensure_ontology_resource_type_choice("chat") or ontology_updated
+        ontology = self.ontology()
+        node_ids_before, rel_ids_before = self.visible_snapshot()
+        current_identities = set()
+        url_index = {}
+
+        def norm_url(url):
+            return str(url or "").strip().rstrip("/").lower()
+
+        for existing in self.nodes:
+            identity = node_identity(existing, ontology)
+            if identity is not None:
+                current_identities.add(repr(identity))
+            url = (existing.get("props") or {}).get("url")
+            if isinstance(url, str) and url.strip():
+                url_index.setdefault(norm_url(url), existing)
+
+        new_nodes = 0
+        new_relationships = 0
+        duplicates_skipped = 0
+        category_counts = {}
+        warnings = []
+
+        def unique_identity_props(labels, props):
+            props = dict(props)
+            candidate = {"id": None, "labels": tuple(labels), "props": props}
+            identity = node_identity(candidate, ontology)
+            if identity is None:
+                return props
+            _label, names, values = identity
+            base_value = values[0] if values else ""
+            base_text = base_value if isinstance(base_value, str) else str(base_value)
+            prop_name = names[0] if names else "name"
+            suffix = 2
+            while repr(identity) in current_identities:
+                props[prop_name] = f"{base_text} ({suffix})"
+                candidate = {"id": None, "labels": tuple(labels), "props": props}
+                identity = node_identity(candidate, ontology)
+                suffix += 1
+            return props
+
+        def add_node(labels, props):
+            nonlocal new_nodes
+            labels = tuple(labels)
+            props = unique_identity_props(labels, props)
+            identifier = f"n{self.next_id}"
+            self.next_id += 1
+            node = {"id": identifier, "labels": labels, "props": props}
+            self.nodes.append(node)
+            identity = node_identity(node, ontology)
+            if identity is not None:
+                current_identities.add(repr(identity))
+            url = props.get("url")
+            if isinstance(url, str) and url.strip():
+                url_index.setdefault(norm_url(url), node)
+            new_nodes += 1
+            return node
+
+        def add_rel_unique(source_id, rel_type, target_id, props=None):
+            nonlocal new_relationships
+            props = dict(props or {})
+            for rel in self.relationships:
+                if rel["source"] == source_id and rel["type"] == rel_type and rel["target"] == target_id:
+                    if rel_type == "INTERACTION":
+                        if rel["props"].get("kind") == props.get("kind"):
+                            return False
+                    else:
+                        return False
+            self.relationships.append({
+                "source": source_id, "type": rel_type, "target": target_id, "props": props,
+            })
+            new_relationships += 1
+            return True
+
+        def existing_resource_by_url(url):
+            if not url:
+                return None
+            return url_index.get(norm_url(url))
+
+        person_id = self.automatic_person_id()
+
+        if "notebooklm" in selected:
+            stats = {"notebooks": 0, "sources": 0, "artifacts": 0, "questions": 0, "chat_responses": 0}
+            for notebook in payload.get("notebooklm", {}).get("notebooks", []):
+                title = notebook.get("title") or "NotebookLM notebook"
+                project = next(
+                    (
+                        n for n in self.nodes
+                        if "Project" in n["labels"] and n["props"].get("name") == title
+                    ),
+                    None,
+                )
+                if project is None:
+                    project = add_node(("Project",), {
+                        "name": title,
+                        "description": notebook.get("description") or "NotebookLM notebook imported from Google Takeout",
+                    })
+                    stats["notebooks"] += 1
+                else:
+                    duplicates_skipped += 1
+                for source in notebook.get("sources", []):
+                    resource = existing_resource_by_url(source.get("url"))
+                    if resource is None:
+                        resource = add_node(("Resource",), {
+                            "name": source.get("title") or "Untitled source",
+                            "url": source.get("url") or "",
+                            "type": source.get("type") or "article",
+                            "description": source.get("description") or "",
+                            "savedDate": source.get("savedDate") or today,
+                        })
+                        stats["sources"] += 1
+                    else:
+                        duplicates_skipped += 1
+                    add_rel_unique(project["id"], "HAS", resource["id"], {})
+                for artifact in notebook.get("artifacts", []):
+                    resource = existing_resource_by_url(artifact.get("url"))
+                    if resource is None:
+                        resource = add_node(("Resource",), {
+                            "name": artifact.get("title") or "Untitled artifact",
+                            "url": artifact.get("url") or "",
+                            "type": artifact.get("type") or "article",
+                            "description": artifact.get("description") or "",
+                            "savedDate": artifact.get("savedDate") or today,
+                        })
+                        stats["artifacts"] += 1
+                    else:
+                        duplicates_skipped += 1
+                    add_rel_unique(project["id"], "HAS", resource["id"], {})
+                for question_entry in notebook.get("questions", []):
+                    if isinstance(question_entry, str):
+                        question_entry = {"prompt": question_entry, "promptType": "user"}
+                    prompt = str(question_entry.get("prompt") or "").strip() or f"NotebookLM chat about {title}"
+                    prompt_type = question_entry.get("promptType") or "user"
+                    question = next(
+                        (
+                            n for n in self.nodes
+                            if "Question" in n["labels"] and n["props"].get("is") == prompt
+                        ),
+                        None,
+                    )
+                    if question is None:
+                        question = add_node(("Question",), {"is": prompt, "promptType": prompt_type})
+                        stats["questions"] += 1
+                    else:
+                        duplicates_skipped += 1
+                        if "promptType" not in question["props"]:
+                            question["props"]["promptType"] = prompt_type
+                    add_rel_unique(question["id"], "ABOUT", project["id"], {})
+                    response = str(question_entry.get("response") or "").strip()
+                    if response:
+                        chat_url = question_entry.get("chat_url") or ""
+                        chat_resource = existing_resource_by_url(chat_url)
+                        if chat_resource is None:
+                            chat_resource = add_node(("Resource",), {
+                                "name": question_entry.get("chat_title") or f"NotebookLM chat response: {prompt[:60]}",
+                                "url": chat_url,
+                                "type": "chat",
+                                "description": response[:20000],
+                                "savedDate": question_entry.get("savedDate") or today,
+                            })
+                            stats["chat_responses"] += 1
+                        else:
+                            duplicates_skipped += 1
+                            if norm_url(chat_url).startswith("notebooklm://"):
+                                chat_resource["props"]["description"] = response[:20000]
+                        add_rel_unique(chat_resource["id"], "ANSWERS", question["id"], {})
+            category_counts["notebooklm"] = stats
+
+        if "keep" in selected:
+            stats = {"notes": 0, "created_links": 0}
+            for note in payload.get("keep", []):
+                url = note.get("url") or ""
+                resource = existing_resource_by_url(url)
+                if resource is None:
+                    resource = add_node(("Resource",), {
+                        "name": note.get("title") or "Untitled keep note",
+                        "url": url,
+                        "type": "notes",
+                        "description": note.get("text") or "",
+                        "savedDate": note.get("savedDate") or today,
+                    })
+                    stats["notes"] += 1
+                else:
+                    duplicates_skipped += 1
+                    if norm_url(url).startswith("keep://"):
+                        resource["props"]["description"] = note.get("text") or resource["props"].get("description", "")
+                        resource["props"]["savedDate"] = note.get("savedDate") or resource["props"].get("savedDate", today)
+                if person_id is not None:
+                    if add_rel_unique(person_id, "CREATED", resource["id"], {}):
+                        stats["created_links"] += 1
+            category_counts["keep"] = stats
+
+        if "saved" in selected:
+            stats = {"resources": 0, "bookmarked_links": 0, "negatives": 0}
+            for link in payload.get("saved", {}).get("links", []):
+                url = link.get("url") or ""
+                if not url:
+                    continue
+                if existing_resource_by_url(url) is not None:
+                    duplicates_skipped += 1
+                    continue
+                date_text = link.get("date") or today
+                resource = add_node(("Resource",), {
+                    "name": link.get("title") or url,
+                    "url": url,
+                    "type": link.get("type") or "bookmark",
+                    "description": link.get("description") or "",
+                    "savedDate": date_text,
+                })
+                stats["resources"] += 1
+                if person_id is not None:
+                    props = {"kind": "bookmarked", "date": date_text, "dateTime": f"{date_text}T00:00:00"}
+                    if add_rel_unique(person_id, "INTERACTION", resource["id"], props):
+                        stats["bookmarked_links"] += 1
+            negatives = payload.get("saved", {}).get("negatives", [])
+            if negatives:
+                try:
+                    save_settings(SETTINGS_FILE, {"negative_preferences": negatives})
+                    stats["negatives"] = len(negatives)
+                except OSError as error:
+                    warnings.append(f"could not save negative preferences: {error}")
+            category_counts["saved"] = stats
+
+        if "books" in selected:
+            stats = {"books": 0}
+            for book in payload.get("books", []):
+                url = book.get("url") or ""
+                if existing_resource_by_url(url) is not None:
+                    duplicates_skipped += 1
+                    continue
+                add_node(("Resource",), {
+                    "name": book.get("title") or "Untitled book",
+                    "url": url,
+                    "type": "book",
+                    "description": book.get("description") or "Google Play Book imported from Google Takeout",
+                    "savedDate": today,
+                })
+                stats["books"] += 1
+            category_counts["books"] = stats
+
+        self.mark_new_items_visible(node_ids_before, rel_ids_before)
+        had_form_values = self.editing is not None or bool(self.entries)
+        if had_form_values:
+            self.cancel_editing()
+        elif ontology_updated:
+            self.build_form()
+        self.refresh_tree()
+        if getattr(self, "quick_active", None) is not None:
+            self.refresh_quick_suggestions(preserve=False)
+        detail_parts = []
+        if "notebooklm" in selected:
+            st = category_counts.get("notebooklm", {})
+            detail_parts.append(
+                f"NotebookLM: {st.get('notebooks', 0)} notebooks, {st.get('sources', 0)} sources, "
+                f"{st.get('artifacts', 0)} artifacts, {st.get('questions', 0)} questions, "
+                f"{st.get('chat_responses', 0)} chat responses"
+            )
+        if "keep" in selected:
+            st = category_counts.get("keep", {})
+            detail_parts.append(f"Keep: {st.get('notes', 0)} notes")
+        if "saved" in selected:
+            st = category_counts.get("saved", {})
+            detail_parts.append(
+                f"Saved/Discover: {st.get('resources', 0)} resources, "
+                f"{st.get('bookmarked_links', 0)} bookmarked links, {st.get('negatives', 0)} negative preferences"
+            )
+        if "books" in selected:
+            detail_parts.append(f"Play Books: {category_counts.get('books', {}).get('books', 0)} books")
+        status = (
+            f"Imported Google Takeout Phase 1: {new_nodes} new nodes, {new_relationships} new relationships"
+        )
+        if duplicates_skipped:
+            status += f", {duplicates_skipped} duplicates skipped"
+        if detail_parts:
+            status += " (" + "; ".join(detail_parts) + ")"
+        if ontology_updated:
+            status += "; added Resource.type choice 'book' to the ontology"
+        if skipped_later:
+            status += "; skipped later-phase categories: " + ", ".join(
+                takeout_import.CATEGORY_LABELS[key] for key in skipped_later
+            )
+        if person_id is None and any(key in selected for key in ("keep", "saved")):
+            status += "; no Person node found, so Person relationships were skipped"
+        if warnings:
+            status += "; warnings: " + "; ".join(warnings)
+        status += ". Use Save to database to keep them."
+        self.status.set(status)
+        return {
+            "nodes_created": new_nodes,
+            "relationships_created": new_relationships,
+            "duplicates_skipped": duplicates_skipped,
+            "categories": category_counts,
+            "ontology_updated": ontology_updated,
+            "negatives_saved": category_counts.get("saved", {}).get("negatives", 0),
+            "skipped_categories": skipped_later,
+            "warnings": warnings,
+            "status": status,
+        }
 
     def project_choices_for_import(self):
         """Project nodes for the import dialog dropdown, reading the database if the tab is empty."""

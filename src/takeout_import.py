@@ -1,0 +1,1549 @@
+"""Google Takeout preview/import helpers.
+
+Phase 0 is a read-only dry-run preview: these functions read the Takeout ZIP
+archive and report candidate nodes/relationships, duplicates already in the
+graph and the ontology additions that would be needed. Nothing in this module
+writes to the database or ontology.
+"""
+
+import csv
+import html
+import io
+import json
+import re
+import zipfile
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote, unquote
+
+# (key, label, phase)
+CATEGORY_SPECS = (
+    ("notebooklm", "NotebookLM notebooks, sources and artifacts", 1),
+    ("keep", "Keep notes", 1),
+    ("saved", "Saved lists and Discover likes/dislikes", 1),
+    ("books", "Google Play Books", 1),
+    ("youtube", "YouTube channels and top/liked videos", 2),
+    ("news", "Google News read articles (aggregated)", 2),
+    ("search", "Search keywords/topics (aggregated)", 3),
+    ("chrome", "Chrome bookmarks and history visits", 3),
+    ("maps", "Saved, labelled and favourite places", 4),
+)
+CATEGORY_LABELS = {key: label for key, label, _phase in CATEGORY_SPECS}
+CATEGORY_PHASES = {key: phase for key, _label, phase in CATEGORY_SPECS}
+DEFAULT_CATEGORIES = tuple(key for key, _label, phase in CATEGORY_SPECS if phase == 1)
+
+DEFAULT_OPTIONS = {
+    "youtube_channels": 100,
+    "youtube_videos": 200,
+    "search_keywords": 50,
+}
+OPTION_LABELS = {
+    "youtube_channels": "YouTube top channels",
+    "youtube_videos": "YouTube top/liked videos",
+    "search_keywords": "Search top keywords",
+}
+
+EXCLUDED_NOTE = (
+    "Not selected (skipped by your choices): Fit health summary, Play Games, Contacts, "
+    "Calendar, Tasks, Play Store app usage/installs."
+)
+
+# Ontology additions the chosen import plan needs (applied only in later phases,
+# never by Phase 0 preview).
+PROPOSED_ONTOLOGY_CHANGES = (
+    {
+        "kind": "node",
+        "name": "Channel",
+        "phase": 2,
+        "description": "node label Channel: name* (str), url (str), platform (str), description (str)",
+    },
+    {
+        "kind": "node",
+        "name": "Place",
+        "phase": 4,
+        "description": "node label Place: name* (str), address (str), category (str), url (str), lastVisited (date), visitCount (int)",
+    },
+    {
+        "kind": "relationship",
+        "name": "FOLLOWS",
+        "source": "Person",
+        "target": "Channel",
+        "phase": 2,
+        "description": "Person -[FOLLOWS]-> Channel: watchCount (int), lastWatched (date), likedCount (int)",
+    },
+    {
+        "kind": "relationship",
+        "name": "VISITED",
+        "source": "Person",
+        "target": "Place",
+        "phase": 4,
+        "description": "Person -[VISITED]-> Place: count (int), first (date), last (date)",
+    },
+    {
+        "kind": "relationship",
+        "name": "SAVED",
+        "source": "Person",
+        "target": "Place",
+        "phase": 4,
+        "description": "Person -[SAVED]-> Place (no properties)",
+    },
+    {
+        "kind": "resource_type_choice",
+        "value": "book",
+        "phase": 1,
+        "description": "Resource.type choice: add 'book' (for Google Play Books)",
+    },
+    {
+        "kind": "resource_type_choice",
+        "value": "chat",
+        "phase": 1,
+        "description": "Resource.type choice: add 'chat' (for NotebookLM chat responses)",
+    },
+    {
+        "kind": "node_property_choice",
+        "node": "Question",
+        "property": "promptType",
+        "choices": ("prompt", "system", "user"),
+        "phase": 1,
+        "description": "Question.promptType choice: prompt, system, user (question provenance; NotebookLM USER chat prompts get 'user')",
+    },
+    {
+        "kind": "interaction_kind_choice",
+        "values": ("watched", "liked"),
+        "phase": 2,
+        "description": "Person -[INTERACTION]-> Resource kind choices: add 'watched' and 'liked' (needed for YouTube videos; confirm before Phase 2)",
+    },
+)
+
+_MY_ACTIVITY_BODY = '<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">'
+_ACTIVITY_DATE_RE = re.compile(r"(\d{1,2} [A-Za-z]{3} \d{4}, \d{2}:\d{2}:\d{2} GMT)")
+_ACTIVITY_DATE_FMT = "%d %b %Y, %H:%M:%S GMT"
+
+STOPWORDS = {
+    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are",
+    "as", "at", "be", "because", "been", "before", "being", "below", "between", "both", "but",
+    "by", "can", "could", "did", "do", "does", "doing", "down", "during", "each", "few", "for",
+    "from", "further", "had", "has", "have", "having", "he", "her", "here", "hers", "herself",
+    "him", "himself", "his", "how", "i", "if", "in", "into", "is", "it", "its", "itself", "just",
+    "me", "more", "most", "my", "myself", "no", "nor", "not", "now", "of", "off", "on", "once",
+    "only", "or", "other", "our", "ours", "ourselves", "out", "over", "own", "same", "she",
+    "should", "so", "some", "such", "than", "that", "the", "their", "theirs", "them", "themselves",
+    "then", "there", "these", "they", "this", "those", "through", "to", "too", "under", "until",
+    "up", "very", "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom",
+    "why", "will", "with", "would", "you", "your", "yours", "yourself", "yourselves", "www",
+    "com", "http", "https", "co", "uk", "google", "search", "searched", "near", "nearby", "best",
+    "top", "new", "best", "get", "use", "using", "vs", "review", "reviews", "price", "buy",
+    "online", "site", "website", "reddit", "youtube", "wikipedia", "wiki", "map", "maps",
+}
+
+
+def normalize_options(options=None):
+    options = options or {}
+    result = {}
+    for key, default in DEFAULT_OPTIONS.items():
+        label = OPTION_LABELS[key]
+        value = options.get(key, default)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text.isdigit() or int(text) < 1:
+                raise ValueError(f"{label} must be a positive whole number, got '{value}'")
+            value = int(text)
+        elif isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{label} must be a positive whole number, got '{value}'")
+        result[key] = min(value, 100000)
+    return result
+
+
+def _norm_url(url):
+    return str(url or "").strip().rstrip("/").lower()
+
+
+def _clip(text, limit=90):
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
+def _existing_index(existing_nodes):
+    urls = set()
+    names = set()
+    names_by_label = defaultdict(set)
+    for node in existing_nodes or ():
+        props = node.get("props") or {}
+        url = props.get("url")
+        if isinstance(url, str) and url.strip():
+            urls.add(_norm_url(url))
+        name = props.get("name")
+        if isinstance(name, str) and name.strip():
+            key = name.strip().lower()
+            names.add(key)
+            for label in node.get("labels", ()) or ():
+                names_by_label[label].add(key)
+    return {"urls": urls, "names": names, "names_by_label": names_by_label}
+
+
+def _category_result(key):
+    return {
+        "key": key,
+        "label": CATEGORY_LABELS.get(key, key),
+        "phase": CATEGORY_PHASES.get(key, 0),
+        "summary": [],
+        "nodes": {},
+        "relationships": {},
+        "duplicates": 0,
+        "duplicate_examples": [],
+        "samples": [],
+        "warnings": [],
+        "items": {},
+    }
+
+
+def _read_text(zf, name):
+    try:
+        return zf.read(name).decode("utf-8", errors="replace")
+    except KeyError:
+        return ""
+
+
+def _activity_bodies(zf, category):
+    data = _read_text(zf, f"Takeout/My Activity/{category}/My Activity.html")
+    if not data:
+        return []
+    return [part.split("</div>", 1)[0] for part in data.split(_MY_ACTIVITY_BODY)[1:]]
+
+
+def _clean_fragment(fragment):
+    text = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(text).replace("\xa0", " ").strip()
+
+
+def _activity_action(body):
+    first = body.split("<br", 1)[0]
+    first = first.split("<a", 1)[0]
+    return re.sub(r"\s+", " ", _clean_fragment(first)).strip()
+
+
+def _parse_activity_date(body):
+    match = _ACTIVITY_DATE_RE.search(html.unescape(body))
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), _ACTIVITY_DATE_FMT)
+    except ValueError:
+        return None
+
+
+def _parse_chat_session(chat_text):
+    """Return (user prompt, model response) from a NotebookLM chat HTML/text."""
+    cleaned = _html_to_text(chat_text, 200000)
+    markers = list(re.finditer(r"\b(MODEL|USER):\s*", cleaned))
+    segments = []
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(cleaned)
+        segments.append((marker.group(1), cleaned[marker.end():end].strip()))
+    user_positions = [i for i, (role, text) in enumerate(segments) if role == "USER" and text]
+    prompt = ""
+    response = ""
+    if user_positions:
+        last_user = user_positions[-1]
+        prompt = segments[last_user][1]
+        for i in range(last_user - 1, -1, -1):
+            if segments[i][0] == "MODEL" and segments[i][1]:
+                response = segments[i][1]
+                break
+        if not response:
+            for i in range(last_user + 1, len(segments)):
+                if segments[i][0] == "MODEL" and segments[i][1]:
+                    response = segments[i][1]
+                    break
+    else:
+        models = [text for role, text in segments if role == "MODEL" and text]
+        response = models[-1] if models else ""
+        if not response:
+            response = cleaned
+    return prompt, response
+
+
+def _preview_notebooklm(zf, names, existing, options):
+    result = _category_result("notebooklm")
+    prefix_root = "Takeout/NotebookLM/"
+    entries = [n for n in names if n.startswith(prefix_root)]
+    dirs = sorted({n[len(prefix_root):].split("/")[0] for n in entries if "/" in n[len(prefix_root):]})
+    notebooks = []
+    source_types = Counter()
+    duplicate_examples = []
+    duplicate_notebooks = 0
+    duplicate_resources = 0
+    total_sources = total_artifacts = total_chats = total_chat_responses = 0
+    for directory in dirs:
+        prefix = f"{prefix_root}{directory}/"
+        sub = [n[len(prefix):] for n in entries if n.startswith(prefix)]
+        title = directory
+        created = ""
+        root_meta = next((e for e in sub if e.endswith(" metadata.json") and "/" not in e), None)
+        if root_meta:
+            try:
+                meta = json.loads(_read_text(zf, prefix + root_meta))
+                title = str(meta.get("title") or directory)
+                created = str((meta.get("metadata") or {}).get("createTime") or "")
+            except (ValueError, TypeError):
+                pass
+        sources = [e for e in sub if e.startswith("Sources/") and e.endswith(" metadata.json")]
+        artifacts = [e for e in sub if e.startswith("Artifacts/") and e.endswith(" metadata.json")]
+        chats = [e for e in sub if e.startswith("Chat History/") and not e.endswith("/")]
+        source_titles = []
+        for source_entry in sources:
+            try:
+                smeta = json.loads(_read_text(zf, prefix + source_entry))
+                content_type = str((smeta.get("metadata") or {}).get("originalSourceContentType") or "UNKNOWN")
+                source_title = str(smeta.get("title") or Path(source_entry).stem.replace(" metadata", ""))
+            except (ValueError, TypeError):
+                content_type = "UNKNOWN"
+                source_title = Path(source_entry).stem
+            source_types[content_type.replace("SOURCE_CONTENT_TYPE_", "")] += 1
+            source_titles.append(source_title)
+        artifact_titles = []
+        for artifact_entry in artifacts:
+            try:
+                ameta = json.loads(_read_text(zf, prefix + artifact_entry))
+                artifact_title = str(ameta.get("title") or artifact_entry)
+            except (ValueError, TypeError):
+                artifact_title = artifact_entry
+            artifact_titles.append(artifact_title)
+        chat_responses = 0
+        for chat_entry in chats:
+            chat_text = _read_text(zf, prefix + chat_entry)
+            _prompt, response = _parse_chat_session(chat_text)
+            if response:
+                chat_responses += 1
+                chat_url = _synthetic_url("notebooklm", f"{directory}/Chat History/{Path(chat_entry).stem}")
+                if _norm_url(chat_url) in existing["urls"]:
+                    duplicate_resources += 1
+                    if len(duplicate_examples) < 5:
+                        duplicate_examples.append(f"Chat response: {directory}")
+        total_sources += len(sources)
+        total_artifacts += len(artifacts)
+        total_chats += len(chats)
+        total_chat_responses += chat_responses
+        if title.strip().lower() in existing["names_by_label"].get("Project", set()):
+            duplicate_notebooks += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(title)
+        notebooks.append({
+            "title": title, "directory": directory, "created": created,
+            "sources": source_titles, "artifacts": artifact_titles, "chat_sessions": len(chats),
+            "chat_responses": chat_responses,
+        })
+    raw_project = len(notebooks)
+    raw_resources = total_sources + total_artifacts + total_chat_responses
+    raw_questions = total_chats
+    new_project = max(0, raw_project - duplicate_notebooks)
+    new_resources = max(0, raw_resources - duplicate_resources)
+    new_questions = raw_questions
+    new_chat_responses = max(0, total_chat_responses - duplicate_resources)
+    result["nodes"] = {"Project": new_project, "Resource": new_resources, "Question": new_questions}
+    # Relationships: Project -[HAS]-> Resource, Question -[ABOUT]-> Project, Resource -[ANSWERS]-> Question
+    result["relationships"] = {
+        "Project -[HAS]-> Resource": new_resources - new_chat_responses,
+        "Question -[ABOUT]-> Project": new_questions,
+        "Resource -[ANSWERS]-> Question": new_chat_responses,
+    }
+    result["duplicates"] = duplicate_notebooks + duplicate_resources
+    result["duplicate_examples"] = duplicate_examples[:5]
+    type_text = ", ".join(f"{k.title()} {v}" for k, v in sorted(source_types.items()))
+    result["summary"] = [
+        f"Notebooks: {len(notebooks)}; sources: {total_sources}; artifacts: {total_artifacts}; "
+        f"chat sessions: {total_chats} (responses: {total_chat_responses})",
+        f"Source types: {type_text or 'none'}",
+        "Mapping: notebooks -> Project; sources/artifacts -> Resource; chat prompts -> Question {promptType='user'}; "
+        "responses -> Resource (type='chat'); Project -[HAS]-> Resource, Question -[ABOUT]-> Project, "
+        "Resource -[ANSWERS]-> Question",
+    ]
+    result["samples"] = [
+        f"Notebook '{nb['title']}': {len(nb['sources'])} sources, {len(nb['artifacts'])} artifacts, "
+        f"{nb['chat_sessions']} chat ({nb.get('chat_responses', 0)} responses)"
+        for nb in notebooks[:5]
+    ]
+    result["items"] = {"notebooks": notebooks}
+    return result
+
+
+def _preview_keep(zf, names, existing, options):
+    result = _category_result("keep")
+    entries = [n for n in names if n.startswith("Takeout/Keep/") and n.endswith(".json")]
+    notes = []
+    trashed = 0
+    archived = 0
+    duplicates = 0
+    duplicate_examples = []
+    for name in entries:
+        try:
+            data = json.loads(_read_text(zf, name))
+        except (ValueError, TypeError):
+            continue
+        if data.get("isTrashed"):
+            trashed += 1
+            continue
+        title = str(data.get("title") or "").strip()
+        text = str(data.get("textContent") or "").strip()
+        if not title:
+            title = next((line.strip() for line in text.splitlines() if line.strip()), "(untitled)")
+        if data.get("isArchived"):
+            archived += 1
+        note_url = _synthetic_url("keep", Path(name).stem)
+        is_dup = _norm_url(note_url) in existing["urls"]
+        if is_dup:
+            duplicates += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(title)
+        notes.append({
+            "title": title,
+            "text": text,
+            "created": data.get("createdTimestampUsec"),
+            "archived": bool(data.get("isArchived")),
+        })
+    new_notes = max(0, len(notes) - duplicates)
+    result["nodes"] = {"Resource": new_notes}
+    result["relationships"] = {"Person -[CREATED]-> Resource": new_notes}
+    result["duplicates"] = duplicates
+    result["duplicate_examples"] = duplicate_examples
+    result["summary"] = [
+        f"Keep notes: {len(entries)} JSON notes; candidates: {len(notes)} (trashed skipped: {trashed}; archived: {archived})",
+        "Mapping: Resource (type='notes', full text in description) + Person -[CREATED]-> Resource",
+    ]
+    result["samples"] = [f"{_clip(n['title'], 70)} ({len(n['text'])} chars{', archived' if n['archived'] else ''})" for n in notes[:6]]
+    result["items"] = {"notes": notes}
+    return result
+
+
+def _discover_liked_and_negative(zf, existing):
+    liked = []
+    negative = []
+    liked_text = _read_text(zf, "Takeout/Discover/Your liked content.csv")
+    lines = liked_text.splitlines()
+    for line in lines[1:] if lines and lines[0].lstrip().lower().startswith("content url") else lines:
+        parts = line.split("\t")
+        url = parts[0].strip() if parts else ""
+        if not url:
+            continue
+        liked.append({"url": url, "liked_date": parts[1].strip() if len(parts) > 1 else ""})
+    negative_text = _read_text(zf, "Takeout/Discover/Not interested setting.csv")
+    lines = negative_text.splitlines()
+    for line in lines[1:] if lines and lines[0].lstrip().lower().startswith("entity name") else lines:
+        parts = line.split("\t")
+        entity = parts[0].strip() if parts else ""
+        if not entity:
+            continue
+        negative.append({"entity": entity, "setting": parts[1].strip() if len(parts) > 1 else ""})
+    return liked, negative
+
+
+def _preview_saved(zf, names, existing, options):
+    result = _category_result("saved")
+    saved_files = sorted(
+        n for n in names
+        if n.startswith("Takeout/Saved/") and n.endswith(".csv") and not n.endswith("Favourite places.csv")
+    )
+    saved_items = []
+    by_list = Counter()
+    for filename in saved_files:
+        list_name = Path(filename).stem
+        text = _read_text(zf, filename)
+        for row in csv.DictReader(io.StringIO(text)):
+            title = (row.get("Title") or "").strip()
+            url = (row.get("URL") or "").strip()
+            if not title and not url:
+                continue
+            by_list[list_name] += 1
+            saved_items.append({
+                "list": list_name,
+                "title": title,
+                "url": url,
+                "note": (row.get("Note") or "").strip(),
+                "tags": (row.get("Tags") or "").strip(),
+            })
+    liked, negative = _discover_liked_and_negative(zf, existing)
+    candidate_urls = []
+    candidates = []
+    for item in saved_items:
+        key = _norm_url(item["url"]) or item["title"].strip().lower()
+        if not key:
+            continue
+        candidates.append(("saved", item, key))
+        candidate_urls.append(key)
+    for item in liked:
+        key = _norm_url(item["url"])
+        if not key:
+            continue
+        candidates.append(("liked", item, key))
+        candidate_urls.append(key)
+    # Deduplicate within the archive first
+    seen = set()
+    unique_candidates = []
+    internal_duplicates = 0
+    for kind, item, key in candidates:
+        if key in seen:
+            internal_duplicates += 1
+            continue
+        seen.add(key)
+        unique_candidates.append((kind, item, key))
+    duplicates = 0
+    duplicate_examples = []
+    new_candidates = []
+    for kind, item, key in unique_candidates:
+        if key in existing["urls"] or (kind == "saved" and not item.get("url") and key in existing["names"]):
+            duplicates += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(item.get("title") or item.get("url") or key)
+            continue
+        new_candidates.append((kind, item))
+    result["nodes"] = {"Resource": len(new_candidates)}
+    result["relationships"] = {"Person -[INTERACTION]-> Resource": len(new_candidates)}
+    result["duplicates"] = duplicates
+    result["duplicate_examples"] = duplicate_examples
+    list_text = ", ".join(f"{name}: {count}" for name, count in sorted(by_list.items()))
+    result["summary"] = [
+        f"Saved list items: {len(saved_items)} ({list_text}); Discover liked URLs: {len(liked)}; "
+        f"not-interested/blocked entities: {len(negative)}",
+        f"Archive duplicates skipped: {internal_duplicates}",
+        "Mapping: saved/liked URLs -> Resource (bookmark/article/website) + Person -[INTERACTION]-> Resource {kind='bookmarked'}; "
+        "negative preferences kept as a filter list (no nodes by default)",
+    ]
+    samples = []
+    for list_name in sorted(by_list):
+        first = next((i for i in saved_items if i["list"] == list_name), None)
+        if first:
+            samples.append(f"Saved '{list_name}': {by_list[list_name]} item(s), e.g. {_clip(first['title'] or first['url'], 70)}")
+    for item in liked[:2]:
+        samples.append(f"Discover liked: {_clip(item['url'], 80)}")
+    if negative:
+        samples.append(f"Not interested/blocked: {len(negative)} entities (e.g. {_clip(negative[0]['entity'], 50)})")
+    result["samples"] = samples[:8]
+    result["items"] = {
+        "saved": saved_items,
+        "liked": liked,
+        "negative": negative,
+        "new_candidates": [{"kind": kind, **item} for kind, item in new_candidates],
+    }
+    return result
+
+
+def _preview_books(zf, names, existing, options):
+    result = _category_result("books")
+    entries = sorted(
+        n for n in names
+        if n.startswith("Takeout/Google Play Books/") and n.endswith(".html")
+    )
+    books = []
+    duplicates = 0
+    duplicate_examples = []
+    for name in entries:
+        relative = name[len("Takeout/Google Play Books/"):]
+        title = Path(relative).stem.replace("_", "'", 1) if "_s " in Path(relative).stem else Path(relative).stem.replace("_", " ")
+        html_text = _read_text(zf, name)
+        match = re.search(r"<title>(.*?)</title>", html_text, re.I | re.S)
+        if match:
+            title = html.unescape(match.group(1)).strip() or title
+        book_url = _synthetic_url("playbooks", title)
+        if _norm_url(book_url) in existing["urls"]:
+            duplicates += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(title)
+        books.append({"title": title, "path": name})
+    new_books = max(0, len(books) - duplicates)
+    result["nodes"] = {"Resource": new_books}
+    result["relationships"] = {}
+    result["duplicates"] = duplicates
+    result["duplicate_examples"] = duplicate_examples
+    result["summary"] = [
+        f"Play Books: {len(books)} book(s); candidates: {new_books}",
+        "Mapping: Resource (type='book' — requires adding 'book' to Resource.type choices in a later phase)",
+    ]
+    result["samples"] = [_clip(book["title"], 80) for book in books[:5]]
+    result["items"] = {"books": books}
+    return result
+
+
+def _parse_youtube(zf, names):
+    data = _read_text(zf, "Takeout/My Activity/YouTube/My Activity.html")
+    bodies = [part.split("</div>", 1)[0] for part in data.split(_MY_ACTIVITY_BODY)[1:]]
+    anchor_re = re.compile(r'<a\b[^>]*href="([^"]*)"[^>]*>(.*?)</a>', re.I | re.S)
+    video_re = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([\w-]+)")
+    channel_re = re.compile(r"youtube\.com/(?:channel/([\w-]+)|@([\w.-]+))")
+    actions = Counter()
+    channels = {}
+    videos = {}
+    max_dt = None
+    for body in bodies:
+        action = _activity_action(body)
+        actions[action] += 1
+        video_id = video_title = channel_id = channel_name = None
+        for match in anchor_re.finditer(body):
+            href = html.unescape(match.group(1))
+            label = html.unescape(re.sub(r"<[^>]+>", "", match.group(2))).replace("\xa0", " ").strip()
+            if video_id is None:
+                vm = video_re.search(href)
+                if vm:
+                    video_id = vm.group(1)
+                    video_title = label or video_id
+                    continue
+            if channel_id is None:
+                cm = channel_re.search(href)
+                if cm:
+                    channel_id = cm.group(1) or ("@" + cm.group(2))
+                    channel_name = label or channel_id
+        dt = _parse_activity_date(body)
+        if dt is not None and (max_dt is None or dt > max_dt):
+            max_dt = dt
+        watched = action.lower().startswith("watched")
+        liked = action.lower().startswith("liked")
+        if channel_id:
+            channel = channels.setdefault(channel_id, {
+                "id": channel_id,
+                "name": channel_name or channel_id,
+                "url": f"https://www.youtube.com/channel/{channel_id}" if not channel_id.startswith("@") else f"https://www.youtube.com/{channel_id}",
+                "likes": 0,
+                "watch_times": [],
+                "last": None,
+            })
+            if channel_name and (not channel["name"] or channel["name"] == channel["id"]):
+                channel["name"] = channel_name
+            if watched:
+                channel["watch_times"].append(dt)
+            if liked:
+                channel["likes"] += 1
+            if dt is not None and (channel["last"] is None or dt > channel["last"]):
+                channel["last"] = dt
+        if video_id:
+            video = videos.setdefault(video_id, {
+                "id": video_id,
+                "title": video_title or video_id,
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "likes": 0,
+                "watch_times": [],
+                "last": None,
+            })
+            if video_title and (not video["title"] or video["title"] == video_id):
+                video["title"] = video_title
+            if watched:
+                video["watch_times"].append(dt)
+            if liked:
+                video["likes"] += 1
+            if dt is not None and (video["last"] is None or dt > video["last"]):
+                video["last"] = dt
+    return bodies, actions, channels, videos, max_dt
+
+
+def _preview_youtube(zf, names, existing, options):
+    result = _category_result("youtube")
+    bodies, actions, channels, videos, max_dt = _parse_youtube(zf, names)
+    if not bodies:
+        result["warnings"].append("No YouTube activity file found")
+        return result
+
+    def weight(ts):
+        if ts is None or max_dt is None:
+            return 1.0
+        return 1.0 if (max_dt - ts).days <= 365 else 0.25
+
+    def channel_score(channel):
+        return sum(weight(ts) for ts in channel["watch_times"]) + 3.0 * channel["likes"]
+
+    def video_score(video):
+        return sum(weight(ts) for ts in video["watch_times"]) + 3.0 * video["likes"]
+
+    channel_list = []
+    for channel in channels.values():
+        channel_list.append({
+            "id": channel["id"], "name": channel["name"], "url": channel["url"],
+            "watches": len(channel["watch_times"]), "likes": channel["likes"],
+            "score": round(channel_score(channel), 2),
+            "last": channel["last"].isoformat() if channel["last"] else "",
+        })
+    channel_list.sort(key=lambda c: (-c["score"], -c["watches"], c["name"].lower()))
+    video_list = []
+    for video in videos.values():
+        video_list.append({
+            "id": video["id"], "title": video["title"], "url": video["url"],
+            "watches": len(video["watch_times"]), "likes": video["likes"],
+            "score": round(video_score(video), 2),
+            "last": video["last"].isoformat() if video["last"] else "",
+        })
+    video_list.sort(key=lambda v: (-v["score"], -v["watches"], v["title"].lower()))
+    max_channels = min(options["youtube_channels"], len(channel_list))
+    max_videos = min(options["youtube_videos"], len(video_list))
+    selected_channels = channel_list[:max_channels]
+    selected_videos = video_list[:max_videos]
+    dup_channels = 0
+    dup_videos = 0
+    duplicate_examples = []
+    for channel in selected_channels:
+        if _norm_url(channel["url"]) in existing["urls"] or channel["name"].strip().lower() in existing["names"]:
+            dup_channels += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(channel["name"])
+    for video in selected_videos:
+        if _norm_url(video["url"]) in existing["urls"]:
+            dup_videos += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(video["title"])
+    new_channels = max(0, len(selected_channels) - dup_channels)
+    new_videos = max(0, len(selected_videos) - dup_videos)
+    watched_records = sum(count for action, count in actions.items() if action.lower().startswith("watched"))
+    liked_records = sum(count for action, count in actions.items() if action.lower().startswith("liked"))
+    result["nodes"] = {"Channel": new_channels, "Resource": new_videos}
+    result["relationships"] = {
+        "Person -[FOLLOWS]-> Channel": new_channels,
+        "Person -[INTERACTION]-> Resource": new_videos,
+    }
+    result["duplicates"] = dup_channels + dup_videos
+    result["duplicate_examples"] = duplicate_examples
+    result["summary"] = [
+        f"Activity records: {len(bodies)} (watched: {watched_records}; liked: {liked_records}; other: {len(bodies) - watched_records - liked_records})",
+        f"Unique channels: {len(channel_list)}; unique videos: {len(video_list)}",
+        f"Selected: top {len(selected_channels)} channels, top/liked {len(selected_videos)} videos "
+        f"(ranking: recency-weighted watches over last 365 days + 3 x likes)",
+        "Mapping: Channel + Person -[FOLLOWS]-> Channel; Resource (youTubeVideo) + Person -[INTERACTION]-> Resource {kind='watched'/'liked'}",
+        "YouTube video interactions need INTERACTION.kind choices 'watched' and 'liked' (proposed; not applied in Phase 0)",
+    ]
+    result["samples"] = [
+        f"Channel {c['name']} ({c['watches']} watches, {c['likes']} likes, score {c['score']})"
+        for c in selected_channels[:4]
+    ] + [
+        f"Video {_clip(v['title'], 60)} ({v['watches']} watches, {v['likes']} likes)"
+        for v in selected_videos[:4]
+    ]
+    result["items"] = {
+        "selected_channels": selected_channels,
+        "selected_videos": selected_videos,
+        "counts": {
+            "records": len(bodies), "channels": len(channel_list), "videos": len(video_list),
+            "watched_records": watched_records, "liked_records": liked_records,
+        },
+    }
+    return result
+
+
+def _preview_news(zf, names, existing, options):
+    result = _category_result("news")
+    bodies = _activity_bodies(zf, "Google News")
+    actions = Counter()
+    articles = {}
+    for body in bodies:
+        action = _activity_action(body)
+        actions[action] += 1
+        if not action.lower().startswith("read"):
+            continue
+        anchor = re.search(r'<a\b[^>]*href="([^"]*)"[^>]*>(.*?)</a>', body, re.I | re.S)
+        if not anchor:
+            continue
+        href = html.unescape(anchor.group(1))
+        title = html.unescape(re.sub(r"<[^>]+>", "", anchor.group(2))).replace("\xa0", " ").strip()
+        match = re.match(r"https?://(?:www\.)?google\.com/url\?(?:[^#]*&)?q=([^&]+)", href)
+        if match:
+            href = unquote(match.group(1))
+        key = _norm_url(href) or title.lower()
+        if not key:
+            continue
+        article = articles.setdefault(key, {"url": href, "title": title, "reads": 0})
+        article["reads"] += 1
+    new_articles = []
+    duplicates = 0
+    duplicate_examples = []
+    for key, article in articles.items():
+        if key in existing["urls"]:
+            duplicates += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(article["title"])
+            continue
+        new_articles.append(article)
+    domains = Counter()
+    for article in articles.values():
+        match = re.match(r"https?://([^/]+)", article["url"])
+        if match:
+            domains[match.group(1).lstrip("www.").lower()] += 1
+    followed = {}
+    for name in ("followed_topics.txt", "followed_sources.txt", "followed_locations.txt", "magazines.txt", "articles.txt"):
+        text = _read_text(zf, f"Takeout/News/{name}")
+        followed[name] = len([line for line in text.splitlines() if line.strip()])
+    result["nodes"] = {"Resource": len(new_articles)}
+    result["relationships"] = {}
+    result["duplicates"] = duplicates
+    result["duplicate_examples"] = duplicate_examples
+    read_records = sum(count for action, count in actions.items() if action.lower().startswith("read"))
+    result["summary"] = [
+        f"Activity records: {len(bodies)} (read: {read_records}); unique read articles: {len(articles)}",
+        f"Top sources: " + (", ".join(f"{d} ({n})" for d, n in domains.most_common(5)) or "none"),
+        "News follow lists: " + ", ".join(f"{k.replace('.txt', '')} {v}" for k, v in followed.items()),
+        "Mapping: aggregate read topics/sources; optional Resource (type='article') nodes for unique articles (no Person link yet)",
+    ]
+    samples = []
+    for article in new_articles[:4]:
+        domain_match = re.match(r"https?://([^/]+)", article["url"])
+        domain = domain_match.group(1).lstrip("www.").lower() if domain_match else ""
+        samples.append(f"{_clip(article['title'], 70)} ({domain})" if domain else _clip(article["title"], 80))
+    if not samples:
+        samples = [f"Top source: {d} ({n} read articles)" for d, n in domains.most_common(5)]
+    result["samples"] = samples
+    result["items"] = {
+        "articles": list(articles.values()),
+        "new_articles": new_articles,
+        "top_domains": domains.most_common(10),
+        "counts": {"records": len(bodies), "read_records": read_records, "unique_articles": len(articles)},
+    }
+    return result
+
+
+def _search_queries(zf):
+    bodies = _activity_bodies(zf, "Search")
+    queries = []
+    action_counts = Counter()
+    for body in bodies:
+        action = _activity_action(body)
+        action_counts[action] += 1
+        if not action.lower().startswith("searched for"):
+            continue
+        first = body.split("<br", 1)[0]
+        first = re.sub(r"^.*?Searched for\s*", "", first, flags=re.I | re.S)
+        anchor = re.search(r'<a\b[^>]*>(.*?)</a>', first, re.I | re.S)
+        if anchor:
+            query = _clean_fragment(anchor.group(1))
+        else:
+            query = _clean_fragment(first)
+        query = re.sub(r"^[\u00a0\s]+|[\u00a0\s]+$", "", query).strip()
+        if query:
+            queries.append(query)
+    return bodies, action_counts, queries
+
+
+def _preview_search(zf, names, existing, options):
+    result = _category_result("search")
+    bodies, action_counts, queries = _search_queries(zf)
+    word_counts = Counter()
+    for query in queries:
+        for token in re.findall(r"[A-Za-z][A-Za-z0-9']{2,}", query.lower()):
+            if len(token) >= 3 and token not in STOPWORDS and not token.isdigit():
+                word_counts[token] += 1
+    top = word_counts.most_common(min(options["search_keywords"], len(word_counts)))
+    max_count = top[0][1] if top else 1
+    existing_topics = existing["names_by_label"].get("Topic", set())
+    keywords = []
+    duplicates = 0
+    duplicate_examples = []
+    for word, count in top:
+        if word in existing_topics:
+            duplicates += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(word)
+            continue
+        keywords.append({
+            "keyword": word,
+            "count": count,
+            "strength": round(100.0 * count / max_count, 1),
+        })
+    result["nodes"] = {"Topic": len(keywords)}
+    result["relationships"] = {"Person -[INTERESTED_IN]-> Topic": len(keywords)}
+    result["duplicates"] = duplicates
+    result["duplicate_examples"] = duplicate_examples
+    result["summary"] = [
+        f"Activity records: {len(bodies)}; queries: {len(queries)} (unique: {len(set(queries))}); "
+        f"unique keywords: {len(word_counts)}; selected top {len(top)}",
+        "Mapping: recurring keywords -> Topic nodes (keywords property) + Person -[INTERESTED_IN]-> Topic {strength 0-100}; "
+        "individual queries are not imported",
+    ]
+    result["samples"] = [f"{word} ({count}, strength {round(100.0 * count / max_count, 1)})" for word, count in top[:10]]
+    result["items"] = {
+        "keywords": keywords,
+        "queries": queries,
+        "counts": {"records": len(bodies), "queries": len(queries), "unique_queries": len(set(queries))},
+    }
+    return result
+
+
+def _parse_chrome(zf):
+    bookmarks = []
+    bm_text = _read_text(zf, "Takeout/Chrome/Bookmarks.html")
+    for match in re.finditer(r"<A\s+([^>]*)>(.*?)</A>", bm_text, re.I | re.S):
+        attrs, label = match.group(1), match.group(2)
+        href = re.search(r'HREF="([^"]*)"', attrs, re.I)
+        add_date = re.search(r'ADD_DATE="(\d+)"', attrs, re.I)
+        url = html.unescape(href.group(1)).strip() if href else ""
+        if not url or url.lower().startswith(("javascript:", "place:", "chrome:")):
+            continue
+        bookmarks.append({
+            "url": url,
+            "title": html.unescape(re.sub(r"<[^>]+>", "", label)).strip(),
+            "added": int(add_date.group(1)) if add_date else None,
+        })
+    history = []
+    try:
+        data = json.loads(_read_text(zf, "Takeout/Chrome/History.json"))
+        history = data.get("Browser History", []) if isinstance(data, dict) else []
+    except (ValueError, TypeError):
+        history = []
+    return bookmarks, history
+
+
+def _preview_chrome(zf, names, existing, options):
+    result = _category_result("chrome")
+    bookmarks, history = _parse_chrome(zf)
+    bookmark_new = []
+    bookmark_duplicates = 0
+    duplicate_examples = []
+    for bookmark in bookmarks:
+        key = _norm_url(bookmark["url"])
+        if not key:
+            continue
+        if key in existing["urls"]:
+            bookmark_duplicates += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(bookmark["title"] or bookmark["url"])
+            continue
+        bookmark_new.append(bookmark)
+    history_by_url = {}
+    total_visits = len(history)
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("url") or "").strip()
+        if not url:
+            continue
+        key = _norm_url(url)
+        record = history_by_url.setdefault(key, {
+            "url": url,
+            "title": str(entry.get("title") or "").strip(),
+            "visits": 0,
+            "last_time_usec": 0,
+        })
+        record["visits"] += 1
+        if entry.get("title") and not record["title"]:
+            record["title"] = str(entry["title"]).strip()
+        try:
+            record["last_time_usec"] = max(record["last_time_usec"], int(entry.get("time_usec") or 0))
+        except (TypeError, ValueError):
+            pass
+    new_history = []
+    history_duplicates = 0
+    duplicate_visit_count = 0
+    for key, record in history_by_url.items():
+        if key in existing["urls"]:
+            history_duplicates += 1
+            duplicate_visit_count += record["visits"]
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(record["title"] or record["url"])
+            continue
+        new_history.append(record)
+    domains = Counter()
+    for record in history_by_url.values():
+        match = re.match(r"https?://([^/]+)", record["url"])
+        if match:
+            domains[match.group(1).lstrip("www.").lower()] += 1
+    new_visits = sum(record["visits"] for record in new_history)
+    result["nodes"] = {"Resource": len(bookmark_new) + len(new_history)}
+    result["relationships"] = {
+        "Person -[INTERACTION]-> Resource": len(bookmark_new) + new_visits,
+    }
+    result["duplicates"] = bookmark_duplicates + history_duplicates
+    result["duplicate_examples"] = duplicate_examples
+    result["summary"] = [
+        f"Chrome bookmarks: {len(bookmarks)} (new: {len(bookmark_new)}; duplicates in graph: {bookmark_duplicates})",
+        f"Chrome history: {total_visits} visits across {len(history_by_url)} unique URLs; new URLs: {len(new_history)}; "
+        f"visits to new URLs: {new_visits}; duplicate URLs skipped: {history_duplicates} ({duplicate_visit_count} visits)",
+        "Top domains in history: " + (", ".join(f"{d} ({n})" for d, n in domains.most_common(5)) or "none"),
+        "Mapping: bookmarks -> Resource (type='bookmark'); history URLs -> Resource (type='browserHistory') + "
+        "Person -[INTERACTION]-> Resource {kind='visit'}; bookmark interactions use kind='bookmarked'",
+    ]
+    result["samples"] = [
+        f"Bookmark {_clip(b['title'], 65)}" for b in bookmark_new[:4]
+    ] + [
+        f"History {_clip(r['title'] or r['url'], 70)} ({r['visits']} visits)" for r in new_history[:4]
+    ] + [f"Top domain: {d} ({n} unique URLs)" for d, n in domains.most_common(3)]
+    result["items"] = {
+        "bookmarks": bookmark_new,
+        "history": new_history,
+        "top_domains": domains.most_common(15),
+        "counts": {
+            "bookmarks": len(bookmarks), "history_visits": total_visits,
+            "history_unique_urls": len(history_by_url), "new_history_urls": len(new_history),
+            "new_history_visits": new_visits,
+        },
+    }
+    return result
+
+
+def _preview_maps(zf, names, existing, options):
+    result = _category_result("maps")
+    places = []
+    labelled = 0
+    favourite = 0
+    followed = 0
+    geo_text = _read_text(zf, "Takeout/Maps/My labelled places/Labelled places.json")
+    if geo_text:
+        try:
+            geo = json.loads(geo_text)
+            for feature in geo.get("features", []) if isinstance(geo, dict) else []:
+                props = feature.get("properties") or {}
+                name = str(props.get("name") or "").strip()
+                address = str(props.get("address") or "").strip()
+                if not (name or address):
+                    continue
+                coords = (feature.get("geometry") or {}).get("coordinates") or []
+                labelled += 1
+                places.append({
+                    "name": name or address,
+                    "address": address,
+                    "category": "",
+                    "source": "Maps labelled place",
+                    "longitude": coords[0] if len(coords) > 0 else None,
+                    "latitude": coords[1] if len(coords) > 1 else None,
+                })
+        except (ValueError, TypeError):
+            result["warnings"].append("Could not read Maps labelled places JSON")
+    favourite_text = _read_text(zf, "Takeout/Saved/Favourite places.csv")
+    if favourite_text:
+        for row in csv.DictReader(io.StringIO(favourite_text)):
+            title = (row.get("Title") or "").strip()
+            url = (row.get("URL") or "").strip()
+            if not title and not url:
+                continue
+            name = title or re.sub(r"^https?://[^/]+", "", url).strip("/").split("+")[0]
+            favourite += 1
+            places.append({
+                "name": name,
+                "address": "",
+                "category": "",
+                "source": "Favourite place",
+                "url": url,
+            })
+    followed_text = _read_text(zf, "Takeout/Maps/Your local followed places/Your local followed places.csv")
+    if followed_text:
+        for row in csv.DictReader(io.StringIO(followed_text)):
+            name = (row.get("Place") or "").strip()
+            if not name:
+                continue
+            followed += 1
+            places.append({
+                "name": name,
+                "address": (row.get("Address") or "").strip(),
+                "category": "",
+                "source": "Local followed place",
+                "url": (row.get("URL") or "").strip(),
+            })
+    # Deduplicate places within the archive by normalised name/address
+    unique_places = []
+    seen = set()
+    internal_duplicates = 0
+    for place in places:
+        key = (place["name"].strip().lower(), place.get("address", "").strip().lower())
+        if key in seen:
+            internal_duplicates += 1
+            continue
+        seen.add(key)
+        unique_places.append(place)
+    new_places = []
+    duplicates = 0
+    duplicate_examples = []
+    for place in unique_places:
+        key = place["name"].strip().lower()
+        if key in existing["names"]:
+            duplicates += 1
+            if len(duplicate_examples) < 5:
+                duplicate_examples.append(place["name"])
+            continue
+        new_places.append(place)
+    result["nodes"] = {"Place": len(new_places)}
+    result["relationships"] = {"Person -[SAVED]-> Place": len(new_places)}
+    result["duplicates"] = duplicates
+    result["duplicate_examples"] = duplicate_examples
+    result["summary"] = [
+        f"Explicit places: {labelled} labelled, {favourite} favourite, {followed} local followed "
+        f"(total {len(places)}; archive duplicates {internal_duplicates})",
+        "Mapping: Place nodes via Person -[SAVED]-> Place; Maps My Activity (visited places) is not imported by your choice 5B",
+    ]
+    result["samples"] = [
+        f"{_clip(p['name'], 60)} [{p['source']}{', ' + _clip(p['address'], 40) if p.get('address') else ''}]"
+        for p in unique_places[:8]
+    ]
+    result["items"] = {
+        "places": new_places,
+        "counts": {
+            "labelled": labelled, "favourite": favourite, "followed": followed,
+            "total": len(places), "unique": len(unique_places),
+        },
+    }
+    return result
+
+
+_PARSERS = {
+    "notebooklm": _preview_notebooklm,
+    "keep": _preview_keep,
+    "saved": _preview_saved,
+    "books": _preview_books,
+    "youtube": _preview_youtube,
+    "news": _preview_news,
+    "search": _preview_search,
+    "chrome": _preview_chrome,
+    "maps": _preview_maps,
+}
+
+
+def ontology_changes_status(changes, ontology=None):
+    out = []
+    for change in changes:
+        status = "to add"
+        if ontology is not None:
+            present = False
+            kind = change["kind"]
+            if kind == "node":
+                present = any(nt.name == change["name"] for nt in ontology.node_types)
+            elif kind == "relationship":
+                present = any(
+                    rt.name == change["name"] and rt.source == change["source"] and rt.target == change["target"]
+                    for rt in ontology.relationship_types
+                )
+            elif kind == "resource_type_choice":
+                try:
+                    node_type = ontology.node_type("Resource")
+                    prop = next(p for p in node_type.properties if p.name == "type")
+                    present = change["value"] in prop.choices
+                except (KeyError, StopIteration):
+                    present = False
+            elif kind == "node_property_choice":
+                try:
+                    node_type = ontology.node_type(change["node"])
+                    prop = next(p for p in node_type.properties if p.name == change["property"])
+                    present = all(value in prop.choices for value in change["choices"])
+                except (KeyError, StopIteration):
+                    present = False
+            elif kind == "interaction_kind_choice":
+                for rt in ontology.relationship_types:
+                    if rt.name == "INTERACTION" and rt.source == "Person" and rt.target == "Resource":
+                        prop = next((p for p in rt.properties if p.name == "kind"), None)
+                        if prop is not None and all(v in prop.choices for v in change["values"]):
+                            present = True
+            status = "already present" if present else "to add"
+        item = dict(change)
+        item["status"] = status
+        out.append(item)
+    return out
+
+
+def preview_archive(zip_path, categories=None, options=None, existing_nodes=None, existing_ontology=None):
+    """Read a Google Takeout ZIP and return a dry-run preview report.
+
+    Nothing is written to disk, the database or the ontology.
+    """
+    zip_path = Path(zip_path)
+    if not zip_path.exists():
+        raise FileNotFoundError(f"Archive not found: {zip_path}")
+    if not zipfile.is_zipfile(zip_path):
+        raise ValueError(f"{zip_path.name} is not a ZIP archive")
+    if categories is None:
+        categories = list(DEFAULT_CATEGORIES)
+    categories = list(categories)
+    unknown = [key for key in categories if key not in CATEGORY_LABELS]
+    if unknown:
+        raise ValueError(f"Unknown Takeout categories: {', '.join(unknown)}")
+    opts = normalize_options(options)
+    existing = _existing_index(existing_nodes)
+    results = []
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = [info.filename for info in zf.infolist() if not info.is_dir()]
+            if not any(name.startswith("Takeout/") for name in names):
+                raise ValueError(f"{zip_path.name} does not look like a Google Takeout archive (no Takeout/ folder)")
+            for key in categories:
+                parser = _PARSERS[key]
+                try:
+                    results.append(parser(zf, names, existing, opts))
+                except Exception as error:  # keep preview usable on partial/broken archives
+                    result = _category_result(key)
+                    result["warnings"].append(f"Could not read {key}: {error}")
+                    results.append(result)
+    except zipfile.BadZipFile as error:
+        raise ValueError(f"{zip_path.name} is not a valid ZIP archive: {error}") from None
+    totals = {"nodes": 0, "relationships": 0, "duplicates": 0}
+    for result in results:
+        totals["nodes"] += sum(result["nodes"].values())
+        totals["relationships"] += sum(result["relationships"].values())
+        totals["duplicates"] += result["duplicates"]
+    return {
+        "archive": str(zip_path),
+        "archive_name": zip_path.name,
+        "size_bytes": zip_path.stat().st_size,
+        "categories": results,
+        "options": opts,
+        "totals": totals,
+        "ontology_changes": ontology_changes_status(PROPOSED_ONTOLOGY_CHANGES, existing_ontology),
+        "excluded_note": EXCLUDED_NOTE,
+    }
+
+
+def _strip_heavy_html(html_text):
+    html_text = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", html_text, flags=re.I | re.S)
+    html_text = re.sub(r"<img\b[^>]*>", " ", html_text, flags=re.I)
+    return html_text
+
+
+def _html_to_text(html_text, limit=4000):
+    text = _strip_heavy_html(html_text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _guess_html_url(html_text, title):
+    cleaned = _strip_heavy_html(html_text)
+    words = {
+        word for word in re.findall(r"[a-z0-9]+", str(title or "").lower())
+        if len(word) >= 4 and word not in STOPWORDS
+    }
+    if not words:
+        return ""
+    best_url = ""
+    best_score = 0
+    for match in re.finditer(r'<a\b[^>]*href="(https?://[^"]+)"', cleaned, re.I):
+        url = html.unescape(match.group(1))
+        url_words = set(re.findall(r"[a-z0-9]+", url.lower()))
+        score = len(words & url_words)
+        if score > best_score:
+            best_score = score
+            best_url = url
+    return best_url if best_score >= 2 else ""
+
+
+def _iso_date_prefix(text):
+    text = str(text or "").strip()
+    if len(text) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", text):
+        return text[:10]
+    return ""
+
+
+def _parse_short_date(text):
+    text = str(text or "").strip()
+    for fmt in ("%d %b %Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
+def _usec_date(usec):
+    try:
+        return datetime.fromtimestamp(int(usec) / 1_000_000, timezone.utc).date().isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _synthetic_url(scheme, relative):
+    return scheme + "://" + quote(str(relative).replace("\\", "/"), safe="/")
+
+
+def _notebooklm_payload(zf, names):
+    names_set = set(names)
+    prefix_root = "Takeout/NotebookLM/"
+    entries = [n for n in names if n.startswith(prefix_root)]
+    directories = sorted({n[len(prefix_root):].split("/")[0] for n in entries if "/" in n[len(prefix_root):]})
+    notebooks = []
+    for directory in directories:
+        prefix = f"{prefix_root}{directory}/"
+        sub = [n[len(prefix):] for n in entries if n.startswith(prefix)]
+        title = directory
+        created = ""
+        root_meta = next((e for e in sub if e.endswith(" metadata.json") and "/" not in e), None)
+        if root_meta:
+            try:
+                meta = json.loads(_read_text(zf, prefix + root_meta))
+                title = str(meta.get("title") or directory)
+                created = _iso_date_prefix((meta.get("metadata") or {}).get("createTime"))
+            except (ValueError, TypeError):
+                pass
+        source_entries = [e for e in sub if e.startswith("Sources/") and e.endswith(" metadata.json")]
+        artifact_entries = [e for e in sub if e.startswith("Artifacts/") and e.endswith(" metadata.json")]
+        chat_entries = [e for e in sub if e.startswith("Chat History/") and not e.endswith("/")]
+        sources = []
+        for source_entry in source_entries:
+            metadata_path = prefix + source_entry
+            base_path = metadata_path[: -len(" metadata.json")]
+            try:
+                smeta = json.loads(_read_text(zf, metadata_path))
+                source_title = str(smeta.get("title") or Path(base_path).name)
+                source_metadata = smeta.get("metadata") or {}
+                content_type = str(source_metadata.get("originalSourceContentType") or "")
+            except (ValueError, TypeError):
+                source_title = Path(base_path).name
+                content_type = ""
+                source_metadata = {}
+            saved_date = (
+                _iso_date_prefix(source_metadata.get("sourceAddedTimestamp"))
+                or _iso_date_prefix((source_metadata.get("revisionData") or {}).get("dateAdded"))
+                or created
+            )
+            if content_type == "SOURCE_CONTENT_TYPE_PDF" or base_path.lower().endswith(".pdf"):
+                resource_type = "pdf"
+            else:
+                resource_type = "article"
+            html_path = base_path + ".html"
+            html_text = _read_text(zf, html_path) if html_path in names_set else ""
+            if html_text:
+                description = _html_to_text(html_text, 4000)
+                url = _guess_html_url(html_text, source_title) if content_type == "SOURCE_CONTENT_TYPE_URL" else ""
+            else:
+                description = f"NotebookLM source ({content_type.replace('SOURCE_CONTENT_TYPE_', '').title() or 'unknown type'})"
+                url = ""
+            if not url:
+                url = _synthetic_url("notebooklm", f"{directory}/Sources/{Path(base_path).name}")
+            sources.append({
+                "title": source_title,
+                "type": resource_type,
+                "url": url,
+                "description": description,
+                "savedDate": saved_date,
+                "content_type": content_type,
+            })
+        artifacts = []
+        for artifact_entry in artifact_entries:
+            metadata_path = prefix + artifact_entry
+            base_path = metadata_path[: -len(" metadata.json")]
+            try:
+                ameta = json.loads(_read_text(zf, metadata_path))
+                artifact_title = str(ameta.get("title") or Path(base_path).name)
+                artifact_type = str(ameta.get("type") or "ARTIFACT").replace("ARTIFACT_TYPE_", "").title()
+                source_count = len(ameta.get("sources") or [])
+            except (ValueError, TypeError):
+                artifact_title = Path(base_path).name
+                artifact_type = "Artifact"
+                source_count = 0
+            description = f"NotebookLM {artifact_type} artifact from notebook '{title}'"
+            if source_count:
+                description += f" ({source_count} source(s))"
+            artifacts.append({
+                "title": artifact_title,
+                "type": "article",
+                "url": _synthetic_url("notebooklm", f"{directory}/Artifacts/{Path(base_path).name}"),
+                "description": description,
+                "savedDate": created,
+            })
+        questions = []
+        for chat_entry in chat_entries:
+            chat_text = _read_text(zf, prefix + chat_entry)
+            prompt, response = _parse_chat_session(chat_text)
+            if not prompt:
+                prompt = f"NotebookLM chat about {title}"
+            prompt = prompt[:1000]
+            questions.append({
+                "prompt": prompt,
+                "promptType": "user",
+                "response": response[:20000],
+                "chat_url": _synthetic_url("notebooklm", f"{directory}/Chat History/{Path(chat_entry).stem}"),
+                "chat_title": f"NotebookLM chat: {prompt[:70]}",
+                "savedDate": created,
+            })
+        description = (
+            f"NotebookLM notebook imported from Google Takeout "
+            f"({len(sources)} sources, {len(artifacts)} artifacts, {len(questions)} chat sessions)."
+        )
+        notebooks.append({
+            "title": title,
+            "description": description,
+            "savedDate": created,
+            "sources": sources,
+            "artifacts": artifacts,
+            "questions": questions,
+        })
+    return {"notebooks": notebooks}
+
+
+def _keep_payload(zf, names):
+    notes = []
+    for name in [n for n in names if n.startswith("Takeout/Keep/") and n.endswith(".json")]:
+        try:
+            data = json.loads(_read_text(zf, name))
+        except (ValueError, TypeError):
+            continue
+        if data.get("isTrashed"):
+            continue
+        title = str(data.get("title") or "").strip()
+        text = str(data.get("textContent") or "").strip()
+        if not title:
+            title = next((line.strip() for line in text.splitlines() if line.strip()), "(untitled)")
+        stem = Path(name).stem
+        notes.append({
+            "title": title,
+            "text": text[:20000],
+            "url": _synthetic_url("keep", stem),
+            "savedDate": _usec_date(data.get("createdTimestampUsec")),
+            "archived": bool(data.get("isArchived")),
+        })
+    return notes
+
+
+def _saved_payload(zf, names, existing):
+    saved_files = sorted(
+        n for n in names
+        if n.startswith("Takeout/Saved/") and n.endswith(".csv") and not n.endswith("Favourite places.csv")
+    )
+    saved_items = []
+    for filename in saved_files:
+        list_name = Path(filename).stem
+        for row in csv.DictReader(io.StringIO(_read_text(zf, filename))):
+            title = (row.get("Title") or "").strip()
+            url = (row.get("URL") or "").strip()
+            if not title and not url:
+                continue
+            saved_items.append({
+                "list": list_name,
+                "title": title,
+                "url": url,
+                "note": (row.get("Note") or "").strip(),
+                "tags": (row.get("Tags") or "").strip(),
+            })
+    liked, negative = _discover_liked_and_negative(zf, existing)
+    links = []
+    seen = set()
+    for item in saved_items:
+        key = _norm_url(item["url"]) or item["title"].strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        description = item["note"]
+        if not description:
+            description = f"Saved from Google Takeout list '{item['list']}'"
+        if item["tags"]:
+            description += f" (tags: {item['tags']})"
+        links.append({
+            "kind": "saved",
+            "list": item["list"],
+            "title": item["title"] or item["url"],
+            "url": item["url"],
+            "type": "bookmark",
+            "description": description,
+            "date": "",
+        })
+    for item in liked:
+        url = item["url"]
+        key = _norm_url(url)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        liked_date = _parse_short_date(item.get("liked_date"))
+        description = "Liked from Google Discover"
+        if item.get("liked_date"):
+            description += f" ({item['liked_date']})"
+        links.append({
+            "kind": "liked",
+            "list": "Discover",
+            "title": url,
+            "url": url,
+            "type": "article",
+            "description": description,
+            "date": liked_date,
+        })
+    return {"links": links, "negatives": negative}
+
+
+def _books_payload(zf, names):
+    books = []
+    for name in sorted(n for n in names if n.startswith("Takeout/Google Play Books/") and n.endswith(".html")):
+        relative = name[len("Takeout/Google Play Books/"):]
+        stem = Path(relative).stem
+        title = stem.replace("_", "'", 1) if "_s" in stem else stem.replace("_", " ")
+        html_text = _read_text(zf, name)
+        match = re.search(r"<title>(.*?)</title>", html_text, re.I | re.S)
+        if match:
+            title = html.unescape(match.group(1)).strip() or title
+        books.append({
+            "title": title,
+            "url": _synthetic_url("playbooks", title),
+            "description": "Google Play Book in Takeout library",
+        })
+    return books
+
+
+def phase1_payload(zip_path, categories=None):
+    """Return structured Phase 1 candidates from a Takeout archive (read-only)."""
+    zip_path = Path(zip_path)
+    if not zip_path.exists():
+        raise FileNotFoundError(f"Archive not found: {zip_path}")
+    if not zipfile.is_zipfile(zip_path):
+        raise ValueError(f"{zip_path.name} is not a ZIP archive")
+    phase1_keys = [key for key, _label, phase in CATEGORY_SPECS if phase == 1]
+    selected = list(phase1_keys) if categories is None else [k for k in categories if k in phase1_keys]
+    result = {
+        "categories": selected,
+        "notebooklm": {"notebooks": []},
+        "keep": [],
+        "saved": {"links": [], "negatives": []},
+        "books": [],
+    }
+    existing = _existing_index([])
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = [info.filename for info in zf.infolist() if not info.is_dir()]
+            if not any(name.startswith("Takeout/") for name in names):
+                raise ValueError(f"{zip_path.name} does not look like a Google Takeout archive (no Takeout/ folder)")
+            if "notebooklm" in selected:
+                result["notebooklm"] = _notebooklm_payload(zf, names)
+            if "keep" in selected:
+                result["keep"] = _keep_payload(zf, names)
+            if "saved" in selected:
+                result["saved"] = _saved_payload(zf, names, existing)
+            if "books" in selected:
+                result["books"] = _books_payload(zf, names)
+    except zipfile.BadZipFile as error:
+        raise ValueError(f"{zip_path.name} is not a valid ZIP archive: {error}") from None
+    return result
+
+
+def format_preview(report):
+    """Format a preview report as plain text for the preview dialog."""
+    lines = [
+        "GOOGLE TAKEOUT DRY RUN PREVIEW (PHASE 0 - NOTHING IS SAVED)",
+        f"Archive: {report['archive']}",
+        f"Size: {report['size_bytes'] / 1_000_000:.2f} MB",
+        f"Selected categories: {len(report['categories'])}",
+        "Options: " + ", ".join(
+            f"{OPTION_LABELS[key]}={value}" for key, value in report["options"].items()
+        ),
+        "",
+        "PLANNED ONTOLOGY CHANGES (not applied by this preview):",
+    ]
+    for change in report["ontology_changes"]:
+        lines.append(f"  [{change['status']}] Phase {change['phase']}: {change['description']}")
+    lines.append("")
+    lines.append("CATEGORY PREVIEWS:")
+    for result in report["categories"]:
+        lines.append("")
+        lines.append(f"--- {result['label']} (Phase {result['phase']}) ---")
+        for warning in result.get("warnings", []):
+            lines.append(f"  WARNING: {warning}")
+        for line in result.get("summary", []):
+            lines.append(f"  {line}")
+        nodes = ", ".join(f"{label}: {count}" for label, count in sorted(result["nodes"].items())) or "none"
+        relationships = ", ".join(
+            f"{label}: {count}" for label, count in sorted(result["relationships"].items())
+        ) or "none"
+        lines.append(f"  Candidate new nodes: {nodes}")
+        lines.append(f"  Candidate new relationships: {relationships}")
+        lines.append(f"  Duplicates skipped: {result['duplicates']}")
+        if result.get("duplicate_examples"):
+            lines.append("    e.g. " + "; ".join(_clip(x, 60) for x in result["duplicate_examples"]))
+        if result.get("samples"):
+            lines.append("  Samples:")
+            for sample in result["samples"]:
+                lines.append(f"    - {sample}")
+    lines.append("")
+    lines.append(
+        f"TOTALS: {report['totals']['nodes']} candidate new nodes, "
+        f"{report['totals']['relationships']} candidate new relationships, "
+        f"{report['totals']['duplicates']} duplicates skipped"
+    )
+    lines.append("")
+    lines.append("DRY RUN ONLY: no database records, settings or ontology changes have been made.")
+    lines.append(report.get("excluded_note", EXCLUDED_NOTE))
+    return "\n".join(lines)

@@ -56,6 +56,19 @@
           "high": null,
           "unit": "",
           "choices": []
+        },
+        {
+          "name": "promptType",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            "prompt",
+            "system",
+            "user"
+          ]
         }
       ]
     },
@@ -238,7 +251,9 @@
             "webpage",
             "bookmark",
             "service",
-            "notes"
+            "notes",
+            "book",
+            "chat"
           ]
         },
         {
