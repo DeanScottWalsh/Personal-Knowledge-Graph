@@ -822,6 +822,30 @@
       "source": "Project",
       "target": "Resource",
       "properties": []
+    },
+    {
+      "name": "RELATED_TO",
+      "source": "Person",
+      "target": "Person",
+      "properties": [
+        {
+          "name": "type",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            "partner",
+            "family",
+            "friend",
+            "colleague",
+            "follows",
+            "admires",
+            "dislikes"
+          ]
+        }
+      ]
     }
   ]
 }

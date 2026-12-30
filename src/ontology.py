@@ -158,6 +158,8 @@ NODE_TYPES: tuple[NodeType, ...] = (
     NodeType("Genre", (PropertyDef("name", required=True),)),
 )
 
+PERSON_CONNECTION_TYPES = ("partner", "family", "friend", "colleague", "follows", "admires", "dislikes")
+
 RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
     RelationshipType(name, source, target)
     for name, source, target in (
@@ -190,6 +192,13 @@ RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
         ("SUPPORTS", "Resource", "Goal"),
         ("BELONGS_TO", "Resource", "Genre"),
     )
+) + (
+    RelationshipType(
+        "RELATED_TO",
+        "Person",
+        "Person",
+        (PropertyDef("type", choices=PERSON_CONNECTION_TYPES),),
+    ),
 )
 
 

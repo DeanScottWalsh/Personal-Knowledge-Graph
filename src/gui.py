@@ -32,18 +32,57 @@ DATABASE_FILE = DATA_DIR / "graph.db"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 
 
+def load_settings(path):
+    """Read the settings JSON file, returning {} when missing or invalid."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(path, updates):
+    """Merge keys into the settings JSON file, preserving unrelated settings."""
+    data = load_settings(path)
+    data.update(updates)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def owner_key(owner):
+    """Stable settings key for an owner: 'app' or 'person:<name>'."""
+    owner = owner or {}
+    if owner.get("type") == "person" and str(owner.get("name") or "").strip():
+        return f"person:{str(owner['name']).strip()}"
+    return "app"
+
+
+def owner_label(owner):
+    owner = owner or {}
+    if owner.get("type") == "person":
+        return f"{owner.get('name')} (Person)"
+    return "App (default)"
+
+
+def load_owner_databases(path):
+    """Return {owner_key: database_path_str} from the settings file."""
+    raw = load_settings(path).get("owner_databases")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value.strip()
+        for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, str) and value.strip()
+    }
+
+
 def load_owner(path):
     """Load the owner setting from a JSON settings file.
 
     Returns {"type": "person", "name": <Person name>} or {"type": "app"} (the default).
     """
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"type": "app"}
-    if not isinstance(data, dict):
-        return {"type": "app"}
-    owner = data.get("owner")
+    owner = load_settings(path).get("owner")
     if not isinstance(owner, dict):
         return {"type": "app"}
     if owner.get("type") == "person" and str(owner.get("name") or "").strip():
@@ -52,10 +91,8 @@ def load_owner(path):
 
 
 def save_owner(path, owner):
-    """Persist the owner setting to a JSON settings file."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"owner": owner}, indent=2) + "\n", encoding="utf-8")
+    """Persist the owner setting to a JSON settings file (keeping other settings)."""
+    save_settings(path, {"owner": owner})
 
 
 def clean_text(text):
@@ -725,6 +762,8 @@ class EditorTab(ttk.Frame):
         settings_tab = getattr(self.app, "settings_tab", None)
         if settings_tab is not None:
             settings_tab.refresh()
+        if data_tab is not None and getattr(data_tab, "quick_active", None) is not None:
+            data_tab.refresh_quick_suggestions(preserve=False)
         return True
 
     def save(self):
@@ -747,6 +786,196 @@ class EditorTab(ttk.Frame):
             messagebox.showerror("Ontology editor", f"Not a valid ontology file: {error}")
 
 
+class SuggestionPanel:
+    """Builds 'Suggested relationships to add' rows and collects the ticked relationships.
+
+    Shared by the Add node form and the Data tab quick-add rows. Rows are keyed by
+    RelationshipType and expose enabled/endpoint/entries variables.
+    """
+
+    def __init__(self, parent, data_tab, title=None, pack_options=None, compact=False):
+        self.data_tab = data_tab
+        self.compact = compact
+        self.pack_options = pack_options if pack_options is not None else {"fill": "x", "padx": 8, "pady": 4}
+        self.frame = ttk.LabelFrame(parent, text=title) if title else ttk.Frame(parent)
+        self.rows = {}
+        self.items = []
+        self._show_kwargs = None
+
+    def snapshot(self):
+        state = {}
+        for rel_type, row in self.rows.items():
+            state[rel_type] = {
+                "enabled": row["enabled"].get(),
+                "endpoint": row["endpoint"].get(),
+                "reverse": row["reverse"].get() if row["reversible"] else False,
+                "values": {name: variable.get() for name, (variable, prop) in row["entries"].items()},
+            }
+        return state
+
+    def clear(self):
+        for child in self.frame.winfo_children():
+            child.destroy()
+        self.rows.clear()
+        self.items.clear()
+
+    def hide(self):
+        self.clear()
+        self.frame.pack_forget()
+
+    def _rebuild(self):
+        kwargs = self._show_kwargs
+        if kwargs is None:
+            return
+        self.show(
+            kwargs["labels"],
+            preserve=True,
+            prop_defaults=kwargs["prop_defaults"],
+            footer=kwargs["footer"],
+        )
+
+    def show(self, labels, *, preserve=True, prefer_owner=False, prop_defaults=None, footer=None):
+        """(Re)build suggestion rows for a new node with the given labels.
+
+        preserve keeps ticked/enabled state, endpoints, reverse direction and property
+        values from the previous rows when the same relationship is still suggested.
+        prefer_owner resets Person endpoints to the owner Person even if another Person
+        was chosen. prop_defaults(prop) optionally fills blank relationship properties.
+        footer(frame) adds widgets below the rows (for example an Add button).
+        """
+        dt = self.data_tab
+        self._show_kwargs = {"labels": list(labels), "prop_defaults": prop_defaults, "footer": footer}
+        state = self.snapshot() if preserve else {}
+        self.clear()
+        labels = self._show_kwargs["labels"]
+        suggestions = [
+            rt for rt in dt.ontology().relationship_types
+            if rt.source in labels or rt.target in labels
+        ]
+        for rel_type in suggestions:
+            saved = state.get(rel_type, {})
+            source_selected = rel_type.source in labels
+            target_selected = rel_type.target in labels
+            # When both ends match the new node's labels (e.g. Topic -> Topic), the default
+            # keeps the existing node as the source and offers a Reverse order checkbox.
+            reversible = source_selected and target_selected
+            reverse_value = bool(saved.get("reverse", False)) if reversible else False
+            new_is_source = reverse_value if reversible else source_selected
+            other_type = rel_type.target if new_is_source else rel_type.source
+            matching = [dt.node_title(node) for node in dt.nodes if other_type in node["labels"]]
+            if other_type == "Person":
+                owner_title = dt.owner_person_title()
+                if owner_title in matching:
+                    matching = [owner_title] + [m for m in matching if m != owner_title]
+            if new_is_source:
+                text = f"New {rel_type.source} -[{rel_type.name}]-> {rel_type.target}"
+            else:
+                text = f"{rel_type.source} -[{rel_type.name}]-> New {rel_type.target}"
+
+            endpoint_value = saved.get("endpoint", "")
+            if prefer_owner and other_type == "Person":
+                endpoint_value = ""
+            if not endpoint_value and other_type == "Person":
+                endpoint_value = dt.owner_person_title()
+            if endpoint_value not in matching:
+                endpoint_value = ""
+            endpoint = tk.StringVar(value=endpoint_value)
+
+            values = dict(saved.get("values", {}))
+            if prop_defaults is not None:
+                for prop in rel_type.properties:
+                    if not values.get(prop.name):
+                        values[prop.name] = prop_defaults(prop)
+
+            item = ttk.Frame(self.frame)
+            if self.compact:
+                item.pack(fill="x", padx=4, pady=2)
+                item.columnconfigure(1, weight=1)
+            else:
+                item.pack(fill="x", padx=6, pady=2)
+            enabled = tk.BooleanVar(value=saved.get("enabled", False))
+            text_var = tk.StringVar(value=text)
+            ttk.Checkbutton(item, textvariable=text_var, variable=enabled).grid(row=0, column=0, columnspan=2, sticky="w")
+            reverse = tk.BooleanVar(value=reverse_value)
+            next_row = 1
+            if reversible:
+                ttk.Checkbutton(
+                    item, text="Reverse order", variable=reverse, command=self._rebuild
+                ).grid(row=1, column=0, columnspan=2, sticky="w", padx=(20, 0))
+                next_row = 2
+
+            entries = {}
+            if self.compact:
+                ttk.Label(item, text=f"Other {other_type} node").grid(row=next_row, column=0, sticky="w", padx=(16, 6))
+                ttk.Combobox(
+                    item, state="readonly" if matching else "disabled", values=matching,
+                    textvariable=endpoint, width=34,
+                ).grid(row=next_row, column=1, sticky="w")
+                if rel_type.properties:
+                    props_frame = ttk.Frame(item)
+                    props_frame.grid(row=next_row + 1, column=0, columnspan=2, sticky="w", padx=(16, 0), pady=(2, 0))
+                    entries = dt.make_property_entries(props_frame, rel_type.properties, values, compact=True)
+            else:
+                ttk.Label(item, text=f"Other {other_type} node").grid(row=next_row, column=0, sticky="w", padx=(20, 4))
+                ttk.Combobox(
+                    item, state="readonly" if matching else "disabled", values=matching,
+                    textvariable=endpoint, width=36,
+                ).grid(row=next_row, column=1, sticky="w")
+                if rel_type.properties:
+                    props_frame = ttk.Frame(item)
+                    props_frame.grid(row=next_row + 1, column=1, sticky="w")
+                    entries = dt.make_property_entries(props_frame, rel_type.properties, values)
+
+            row = {
+                "rt": rel_type,
+                "new_is_source": new_is_source,
+                "other_type": other_type,
+                "reversible": reversible,
+                "reverse": reverse,
+                "text_var": text_var,
+                "enabled": enabled,
+                "endpoint": endpoint,
+                "entries": entries,
+            }
+            self.rows[rel_type] = row
+            self.items.append(row)
+
+        if self.items:
+            if footer is not None:
+                footer(self.frame)
+            self.frame.pack(**self.pack_options)
+        else:
+            self.frame.pack_forget()
+        return len(self.items)
+
+    def collect(self):
+        dt = self.data_tab
+        found = []
+        for rel_type, row in self.rows.items():
+            if not row["enabled"].get():
+                continue
+            other_type = row["other_type"]
+            other_id = dt.selected_node_id(row["endpoint"])
+            other_node = dt.node_by_id(other_id) if other_id else None
+            if other_node is None or other_type not in other_node["labels"]:
+                raise ValueError(
+                    f"{rel_line(rel_type)}: select an existing {other_type} node or untick it"
+                )
+            props = {}
+            for name, (variable, prop) in row["entries"].items():
+                value = variable.get().strip()
+                if not value:
+                    if prop.required:
+                        raise ValueError(f"{rel_line(rel_type)}: '{name}' is required")
+                    continue
+                try:
+                    props[name] = parse_value(value, prop)
+                except ValueError as error:
+                    raise ValueError(f"{rel_line(rel_type)}: '{name}': {error}") from None
+            found.append((rel_type, "source" if row["new_is_source"] else "target", other_id, props))
+        return found
+
+
 class DataTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -761,7 +990,6 @@ class DataTab(ttk.Frame):
         self.entries = {}
         self.entries_owner = None
         self._press_selection = ()
-        self.suggestion_rows = {}
         self.editing = None
         self.kind = tk.StringVar(value="node")
         self.rel_choice = tk.StringVar()
@@ -782,7 +1010,6 @@ class DataTab(ttk.Frame):
         self.canvas.bind_all("<MouseWheel>", self.on_page_wheel)
 
         self.import_frame = ttk.LabelFrame(self.content, text="Import")
-        self.import_frame.pack(fill="x", padx=8, pady=(4, 2))
         import_rows = (
             ("download bookmarks from Firefox and select file", self.import_bookmarks),
             ("Download browsing history from Edge and select file", self.import_browsing_history),
@@ -794,11 +1021,67 @@ class DataTab(ttk.Frame):
             ttk.Label(row, text=label_text).pack(side="left")
             ttk.Button(row, text="Import", command=command).pack(side="left", padx=(8, 0))
 
-        top = ttk.Frame(self.content)
-        top.pack(fill="x", padx=8, pady=4)
-        ttk.Label(top, text="Add:").pack(side="left")
+        self.quick_frame = ttk.LabelFrame(self.content, text="Add about you (quick add)")
+        self.quick_rows = []
+        self.quick_active = None
+        quick_specs = (
+            ("add a topic or genre you are interested in", "Topic", ("Topic", "Genre")),
+            ("add an activity you do", "Activity", ("Activity",)),
+            ("add a goal you have", "Goal", ("Goal",)),
+            ("add a project you are working on", "Project", ("Project",)),
+            ("add someone you know, follow or admire", "Person", ("Person",)),
+        )
+        for index, (label_text, label, label_options) in enumerate(quick_specs):
+            container = ttk.Frame(self.quick_frame)
+            container.pack(fill="x", padx=4, pady=2)
+            row_frame = ttk.Frame(container)
+            row_frame.pack(fill="x")
+            row_frame.columnconfigure(1, weight=1)
+            label_widget = ttk.Label(row_frame, text=label_text)
+            label_widget.grid(row=0, column=0, sticky="w", padx=(0, 6))
+            var = tk.StringVar()
+            entry = ttk.Entry(row_frame, textvariable=var, width=12)
+            entry.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+            button = ttk.Button(row_frame, text="Add", width=5, command=lambda i=index: self.quick_add_node(i))
+            button.grid(row=0, column=2, sticky="e")
+            entry.bind("<FocusIn>", lambda event, i=index: self.show_quick_suggestions(i))
+            entry.bind("<Button-1>", lambda event, i=index: self.show_quick_suggestions(i))
+            entry.bind("<Return>", lambda event, i=index: self.quick_add_node(i))
+            label_widget.bind("<Button-1>", lambda event, e=entry: e.focus_set())
+            # Inline suggestion area directly below this row's question; packed only when active.
+            slot = ttk.Frame(container)
+            header = ttk.Frame(slot)
+            header.pack(fill="x")
+            panel = SuggestionPanel(slot, self, pack_options={"fill": "x"}, compact=True)
+            self.quick_rows.append({
+                "label_text": label_text,
+                "label_var": tk.StringVar(value=label),
+                "label_options": label_options,
+                "var": var,
+                "container": container,
+                "frame": row_frame,
+                "label_widget": label_widget,
+                "entry": entry,
+                "button": button,
+                "slot": slot,
+                "header": header,
+                "panel": panel,
+            })
+
+        # Import and quick-add are placed side by side above the Add: row. The Add: row's
+        # top padding reserves their height (see update_top_panels_height), so no packed
+        # widget overlaps the placed panels and hides them.
+        self._top_panels_geom = None
+        self._top_panels_height = 130
+        self.content.bind("<Configure>", self.layout_top_panels, add="+")
+        self.quick_frame.bind("<Configure>", lambda event: self.update_top_panels_height(), add="+")
+        self.import_frame.bind("<Configure>", lambda event: self.update_top_panels_height(), add="+")
+
+        self.top_row = ttk.Frame(self.content)
+        self.top_row.pack(fill="x", padx=8, pady=(self._top_panels_height, 4))
+        ttk.Label(self.top_row, text="Add:").pack(side="left")
         for text, value in (("Node", "node"), ("Relationship", "relationship")):
-            ttk.Radiobutton(top, text=text, value=value, variable=self.kind, command=self.on_kind_change).pack(side="left", padx=8)
+            ttk.Radiobutton(self.top_row, text=text, value=value, variable=self.kind, command=self.on_kind_change).pack(side="left", padx=8)
 
         self.mode = tk.StringVar()
         ttk.Label(self.content, textvariable=self.mode, anchor="w", font=("Segoe UI", 10, "bold")).pack(fill="x", padx=8, pady=2)
@@ -806,7 +1089,13 @@ class DataTab(ttk.Frame):
         self.form.pack(fill="x", padx=8, pady=4)
         self.suggestions_slot = ttk.Frame(self.content)
         self.suggestions_slot.pack(fill="x")
-        self.suggestions_frame = ttk.LabelFrame(self.suggestions_slot, text="Suggested relationships to add with this node")
+        self.suggestion_panel = SuggestionPanel(
+            self.suggestions_slot,
+            self,
+            title="Suggested relationships to add with this node",
+        )
+        self.suggestions_frame = self.suggestion_panel.frame
+        self.suggestion_rows = self.suggestion_panel.rows
         self.filter_label = None
         self.filter_labels = ["All"]
         self.filter_var = tk.StringVar(value="All")
@@ -844,7 +1133,45 @@ class DataTab(ttk.Frame):
         ttk.Button(buttons, text="Delete selected", command=self.delete_selected).pack(side="left")
         ttk.Button(buttons, text="Load from database", command=self.load_from_database).pack(side="left", padx=(8, 8))
         ttk.Button(buttons, text="Save to database", command=self.save_to_database).pack(side="left")
+        if hasattr(self.app, "active_db_var"):
+            ttk.Label(buttons, textvariable=self.app.active_db_var, wraplength=520, justify="right").pack(side="right", padx=(12, 0))
         ttk.Label(self.content, textvariable=self.status, anchor="w").pack(fill="x", padx=8, pady=4)
+        self.layout_top_panels()
+
+    def layout_top_panels(self, event=None):
+        """Place Import and quick-add panels side by side above the Add form."""
+        if not hasattr(self, "quick_frame"):
+            return
+        total = self.content.winfo_width()
+        if total <= 1:
+            total = 979
+        left_x, right_margin, gap, top_y = 8, 8, 8, 4
+        import_req = self.import_frame.winfo_reqwidth() or 478
+        avail = max(200, total - left_x - right_margin - gap)
+        if avail < import_req + 240:
+            import_w = max(180, int(avail * 0.5))
+        else:
+            import_w = import_req
+        quick_x = left_x + import_w + gap
+        quick_w = max(140, total - right_margin - quick_x)
+        geom = (left_x, top_y, import_w, quick_x, quick_w)
+        if geom != self._top_panels_geom:
+            self._top_panels_geom = geom
+            self.import_frame.place(x=left_x, y=top_y, width=import_w)
+            self.quick_frame.place(x=quick_x, y=top_y, width=quick_w)
+        self.update_top_panels_height()
+
+    def update_top_panels_height(self):
+        if not hasattr(self, "top_row"):
+            return
+        try:
+            self.quick_frame.update_idletasks()
+            height = max(self.import_frame.winfo_reqheight(), self.quick_frame.winfo_reqheight()) + 10
+        except tk.TclError:
+            return
+        if height > 20 and height != self._top_panels_height:
+            self._top_panels_height = height
+            self.top_row.pack_configure(pady=(height, 4))
 
     def on_page_wheel(self, event):
         name = str(event.widget)
@@ -856,6 +1183,11 @@ class DataTab(ttk.Frame):
 
     def ontology(self):
         return self.app.ontology
+
+    def database_file(self):
+        """Active database path (follows owner database switches)."""
+        path = getattr(self.app, "database_path", None)
+        return Path(path) if path is not None else Path(DATABASE_FILE)
 
     def owner_person_node(self):
         """Return the owner Person node from self.nodes, or None if owner is app or not loaded."""
@@ -880,6 +1212,185 @@ class DataTab(ttk.Frame):
         if node is not None:
             return node["id"]
         return pick_person_id(self.nodes)
+
+    @property
+    def quick_suggestion_items(self):
+        """Suggestion rows of the currently open quick-add row."""
+        if self.quick_active is None:
+            return []
+        return self.quick_rows[self.quick_active]["panel"].items
+
+    def show_quick_suggestions(self, index):
+        row = self.quick_rows[index]
+        if index == self.quick_active and row["slot"].winfo_ismapped():
+            return
+        if self.quick_active is not None and self.quick_active != index:
+            old = self.quick_rows[self.quick_active]
+            old["panel"].hide()
+            old["slot"].pack_forget()
+        self.quick_active = index
+        row["slot"].pack(fill="x", padx=(20, 2), pady=(2, 4))
+        self.refresh_quick_suggestions(preserve=False)
+
+    def hide_quick_suggestions(self):
+        if self.quick_active is not None:
+            row = self.quick_rows[self.quick_active]
+            row["panel"].hide()
+            row["slot"].pack_forget()
+        self.quick_active = None
+        self.update_top_panels_height()
+
+    def refresh_quick_suggestions(self, preserve=True, prefer_owner=False):
+        if self.quick_active is None:
+            return
+        row = self.quick_rows[self.quick_active]
+        label = row["label_var"].get()
+        header = row["header"]
+        for child in header.winfo_children():
+            child.destroy()
+
+        top = ttk.Frame(header)
+        top.pack(fill="x")
+        ttk.Label(top, text=f"Suggested relationships to add with this {label}").pack(side="left")
+        ttk.Button(top, text="Hide", width=5, command=self.hide_quick_suggestions).pack(side="right")
+
+        if len(row["label_options"]) > 1:
+            type_row = ttk.Frame(header)
+            type_row.pack(fill="x", pady=2)
+            ttk.Label(type_row, text="Node type:").pack(side="left", padx=(0, 6))
+            combo = ttk.Combobox(
+                type_row, textvariable=row["label_var"], values=list(row["label_options"]),
+                state="readonly", width=10,
+            )
+            combo.pack(side="left")
+            combo.bind("<<ComboboxSelected>>", lambda event: self.refresh_quick_suggestions(preserve=False))
+
+        ttk.Label(
+            header,
+            text="Use Add above for a simple node, or tick relationships and click 'Add node with relationships' below.",
+            wraplength=430,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 2))
+
+        index = self.quick_active
+        row["add_with_relationships_button"] = None
+
+        def add_footer(frame, index=index):
+            button = ttk.Button(
+                frame,
+                text="Add node with relationships",
+                command=lambda: self.quick_add_node(index, with_relationships=True),
+            )
+            button.pack(anchor="w", padx=4, pady=(4, 2))
+            row["add_with_relationships_button"] = button
+
+        count = row["panel"].show(
+            [label],
+            preserve=preserve,
+            prefer_owner=prefer_owner,
+            prop_defaults=self.default_quick_rel_prop,
+            footer=add_footer,
+        )
+        if count == 0:
+            ttk.Label(
+                header,
+                text=f"No relationships involving {label} are in the current ontology.",
+                wraplength=430,
+                justify="left",
+            ).pack(anchor="w", pady=2)
+        self.update_top_panels_height()
+
+    @staticmethod
+    def default_quick_rel_prop(prop):
+        if prop.choices:
+            for preferred in ("friend", "sometimes"):
+                if preferred in prop.choices:
+                    return preferred
+            return prop.choices[0]
+        if prop.required and prop.type in ("int", "float"):
+            return "1"
+        return ""
+
+    def collect_quick_suggestions(self):
+        if self.quick_active is None:
+            return []
+        return self.quick_rows[self.quick_active]["panel"].collect()
+
+    def quick_add_node(self, index, with_relationships=False):
+        """Add a node from a quick-add row.
+
+        The row's Add button adds a simple node. with_relationships=True (the
+        'Add node with relationships' button under the suggestions) also creates any
+        ticked suggested relationships.
+        """
+        row = self.quick_rows[index]
+        text = row["var"].get().strip()
+        if not text:
+            self.status.set("Type a value in the quick-add input first")
+            row["entry"].focus_set()
+            return
+        label = row["label_var"].get()
+        ontology = self.ontology()
+        try:
+            node_type = ontology.node_type(label)
+        except KeyError:
+            self.status.set(f"Node not added: '{label}' is not in the current ontology")
+            return
+        required = node_type.required_properties()
+        if required:
+            primary_prop = required[0]
+        else:
+            named = [p for p in node_type.properties if p.name == "name"]
+            primary_prop = named[0] if named else (node_type.properties[0] if node_type.properties else None)
+        try:
+            props = {}
+            if primary_prop is not None:
+                props[primary_prop.name] = parse_value(text, primary_prop)
+            for prop in required:
+                if prop.name not in props or props[prop.name] in (None, ""):
+                    raise ValueError(f"'{prop.name}' is required (use the full form below to fill it)")
+            suggested = (
+                self.collect_quick_suggestions()
+                if with_relationships and index == self.quick_active
+                else []
+            )
+            candidate = {"id": None, "labels": (label,), "props": props}
+            identity = node_identity(candidate, ontology)
+            if identity is not None:
+                for other in self.nodes:
+                    if node_identity(other, ontology) == identity:
+                        _, names, values = identity
+                        shown = ", ".join(f"{n}='{format_value(v)}'" for n, v in zip(names, values))
+                        raise ValueError(f"{label} with {shown} already exists ({self.node_title(other)})")
+        except ValueError as error:
+            self.status.set(f"Node not added: {error}")
+            return
+
+        identifier = f"n{self.next_id}"
+        self.next_id += 1
+        self.nodes.append({"id": identifier, "labels": (label,), "props": props})
+        for rt, side, other_id, rel_props in suggested:
+            if side == "source":
+                self.relationships.append({"source": identifier, "type": rt.name, "target": other_id, "props": rel_props})
+            else:
+                self.relationships.append({"source": other_id, "type": rt.name, "target": identifier, "props": rel_props})
+        ticked = index == self.quick_active and any(
+            item["enabled"].get() for item in self.quick_suggestion_items
+        )
+        row["var"].set("")
+        self.refresh_tree()
+        self.refresh_suggestions()
+        if index == self.quick_active:
+            self.refresh_quick_suggestions(preserve=True)
+        if suggested:
+            self.status.set(f"Added {identifier} ({label}: {text}) with {len(suggested)} relationship(s)")
+        elif ticked and not with_relationships:
+            self.status.set(
+                f"Added {identifier} ({label}: {text}) without relationships. "
+                "Click 'Add node with relationships' to include the ticked suggestions."
+            )
+        else:
+            self.status.set(f"Added {identifier} ({label}: {text})")
 
     def has_unsaved_changes(self):
         if (self.nodes, self.relationships) != self.saved_data:
@@ -999,8 +1510,29 @@ class DataTab(ttk.Frame):
             child.destroy()
         self.entries = self.make_property_entries(frame, properties, values)
 
-    def make_property_entries(self, frame, properties, values):
+    def make_property_entries(self, frame, properties, values, compact=False):
         entries = {}
+        if compact:
+            frame.columnconfigure(1, weight=1)
+            for row, prop in enumerate(properties):
+                hint = prop.describe()
+                if hint == "str":
+                    hint = ""
+                label_text = prop.name + ("*" if prop.required else "") + (f" ({hint})" if hint else "")
+                ttk.Label(frame, text=label_text, wraplength=230, justify="left").grid(
+                    row=row, column=0, sticky="w", padx=(4, 6), pady=1
+                )
+                variable = tk.StringVar(value=values.get(prop.name, ""))
+                if prop.choices:
+                    widget = ttk.Combobox(
+                        frame, textvariable=variable, values=list(prop.choices),
+                        state="readonly", width=18,
+                    )
+                else:
+                    widget = ttk.Entry(frame, textvariable=variable, width=12)
+                widget.grid(row=row, column=1, sticky="w", pady=1)
+                entries[prop.name] = (variable, prop)
+            return entries
         frame.columnconfigure(1, weight=1)
         for row, prop in enumerate(properties):
             hint = prop.describe()
@@ -1024,91 +1556,21 @@ class DataTab(ttk.Frame):
                 self.prop_values[name] = variable.get()
 
     def refresh_suggestions(self):
-        state = {}
-        for rel_type, row in self.suggestion_rows.items():
-            state[rel_type] = {
-                "enabled": row["enabled"].get(),
-                "endpoint": row["endpoint"].get(),
-                "values": {name: variable.get() for name, (variable, prop) in row["entries"].items()},
-            }
-        for child in self.suggestions_frame.winfo_children():
-            child.destroy()
-        self.suggestion_rows = {}
         if self.kind.get() != "node" or self.is_editing("node"):
-            self.suggestions_frame.pack_forget()
+            self.hide_suggestions()
             return
-        labels = self.selected_labels
-        suggestions = [
-            rt for rt in self.ontology().relationship_types
-            if rt.source in labels or rt.target in labels
-        ]
-        if not suggestions:
-            self.suggestions_frame.pack_forget()
-            return
-        for rel_type in suggestions:
-            saved = state.get(rel_type, {})
-            new_is_source = rel_type.source in labels
-            other_type = rel_type.target if new_is_source else rel_type.source
-            matching = [self.node_title(node) for node in self.nodes if other_type in node["labels"]]
-            if other_type == "Person" and self.owner_person_title() in matching:
-                owner_title = self.owner_person_title()
-                matching = [owner_title] + [m for m in matching if m != owner_title]
-            if new_is_source:
-                text = f"New {rel_type.source} -[{rel_type.name}]-> {rel_type.target}"
-            else:
-                text = f"{rel_type.source} -[{rel_type.name}]-> New {rel_type.target}"
-            row = ttk.Frame(self.suggestions_frame)
-            row.pack(fill="x", padx=6, pady=2)
-            enabled = tk.BooleanVar(value=saved.get("enabled", False))
-            ttk.Checkbutton(row, text=text, variable=enabled).grid(row=0, column=0, columnspan=2, sticky="w")
-            endpoint_value = saved.get("endpoint", "")
-            if not endpoint_value and other_type == "Person":
-                endpoint_value = self.owner_person_title()
-            endpoint = tk.StringVar(value=endpoint_value)
-            values = dict(saved.get("values", {}))
-            ttk.Label(row, text=f"Other {other_type} node").grid(row=1, column=0, sticky="w", padx=(20, 4))
-            combo = ttk.Combobox(row, state="readonly" if matching else "disabled", values=matching, textvariable=endpoint, width=36)
-            combo.grid(row=1, column=1, sticky="w")
-            if endpoint.get() not in matching:
-                endpoint.set("")
-            entries = {}
-            if rel_type.properties:
-                props_frame = ttk.Frame(row)
-                props_frame.grid(row=2, column=1, sticky="w")
-                entries = self.make_property_entries(props_frame, rel_type.properties, values)
-            self.suggestion_rows[rel_type] = {"enabled": enabled, "endpoint": endpoint, "entries": entries}
-        ttk.Button(self.suggestions_frame, text="Add node with relationship(s)", command=lambda: self.add_node(True)).pack(anchor="w", padx=6, pady=4)
-        self.suggestions_frame.pack(fill="x", padx=8, pady=4)
+        self.suggestion_panel.show(
+            self.selected_labels,
+            footer=lambda frame: ttk.Button(
+                frame, text="Add node with relationship(s)", command=lambda: self.add_node(True)
+            ).pack(anchor="w", padx=6, pady=4),
+        )
 
     def hide_suggestions(self):
-        for child in self.suggestions_frame.winfo_children():
-            child.destroy()
-        self.suggestion_rows = {}
-        self.suggestions_frame.pack_forget()
+        self.suggestion_panel.hide()
 
     def collect_suggested_relationships(self):
-        found = []
-        for rel_type, row in self.suggestion_rows.items():
-            if not row["enabled"].get():
-                continue
-            new_is_source = rel_type.source in self.selected_labels
-            other_type = rel_type.target if new_is_source else rel_type.source
-            other_id = self.selected_node_id(row["endpoint"])
-            if other_id is None:
-                raise ValueError(f"{rel_line(rel_type)}: select an existing {other_type} node, or untick it")
-            props = {}
-            for name, (variable, prop) in row["entries"].items():
-                value = variable.get().strip()
-                if not value:
-                    if prop.required:
-                        raise ValueError(f"{rel_line(rel_type)}: '{name}' is required")
-                    continue
-                try:
-                    props[name] = parse_value(value, prop)
-                except ValueError as error:
-                    raise ValueError(f"{rel_line(rel_type)}: '{name}': {error}") from None
-            found.append((rel_type, "source" if new_is_source else "target", other_id, props))
-        return found
+        return self.suggestion_panel.collect()
 
     def collect_properties(self):
         props = {}
@@ -1163,7 +1625,7 @@ class DataTab(ttk.Frame):
             self.status.set(f"Added {identifier}")
         self.prop_values = {}
         self.entries = {}
-        self.suggestion_rows = {}
+        self.suggestion_panel.clear()
         self.on_labels_change()
         folder = props.get("folder")
         if "Project" in added_labels and folder:
@@ -1220,18 +1682,23 @@ class DataTab(ttk.Frame):
         node["props"] = props
         owner = getattr(self.app, "owner", None) or {}
         if owner.get("type") == "person" and owner.get("name") == old_name:
+            updates = {}
             if "Person" in labels and props.get("name"):
                 owner["name"] = props["name"]
-                try:
-                    save_owner(SETTINGS_FILE, owner)
-                except OSError:
-                    pass
+                updates["owner"] = owner
+                odb = getattr(self.app, "owner_databases", None)
+                if isinstance(odb, dict):
+                    old_key = f"person:{old_name}"
+                    if old_key in odb:
+                        odb[f"person:{owner['name']}"] = odb.pop(old_key)
+                        updates["owner_databases"] = odb
             else:
                 self.app.owner = {"type": "app"}
-                try:
-                    save_owner(SETTINGS_FILE, self.app.owner)
-                except OSError:
-                    pass
+                updates["owner"] = self.app.owner
+            try:
+                save_settings(SETTINGS_FILE, updates)
+            except OSError:
+                pass
         self.editing = None
         self.refresh_tree()
         self.status.set(f"Saved changes to {self.node_title(node)}")
@@ -1583,10 +2050,36 @@ class DataTab(ttk.Frame):
             ]
             if not allowed:
                 raise ValueError(f"{self.describe_relationship(rel)} is not allowed by the ontology")
-            for prop in allowed[0].properties:
-                if prop.required and not rel["props"].get(prop.name):
-                    raise ValueError(f"{self.describe_relationship(rel)}: '{prop.name}' is required")
-                check_type(self.describe_relationship(rel), prop, rel["props"].get(prop.name))
+            if len(allowed) == 1:
+                self.check_relationship_props(rel, allowed[0])
+                continue
+            # A node with several labels (for example Activity + Topic) can match more than
+            # one relationship definition. Accept the edge when any matching definition fits
+            # its properties; otherwise report the problem from the closest definition.
+            best_score = None
+            best_error = None
+            for rt in allowed:
+                try:
+                    self.check_relationship_props(rel, rt)
+                    best_error = None
+                    break
+                except ValueError as error:
+                    prop_names = set(rel["props"])
+                    rt_names = {p.name for p in rt.properties}
+                    missing = sum(
+                        1 for p in rt.properties if p.required and not rel["props"].get(p.name)
+                    )
+                    score = (missing, 2 * len(prop_names - rt_names) + len(rt_names - prop_names))
+                    if best_score is None or score < best_score:
+                        best_score, best_error = score, error
+            if best_error is not None:
+                raise best_error
+
+    def check_relationship_props(self, rel, rel_type):
+        for prop in rel_type.properties:
+            if prop.required and not rel["props"].get(prop.name):
+                raise ValueError(f"{self.describe_relationship(rel)}: '{prop.name}' is required")
+            check_type(self.describe_relationship(rel), prop, rel["props"].get(prop.name))
 
     def describe_relationship(self, rel):
         source = self.node_by_id(rel["source"])
@@ -1622,12 +2115,13 @@ class DataTab(ttk.Frame):
 
     def import_bookmark_json(self, path):
         bookmarks_by_url, occurrences = parse_firefox_bookmarks(path)
+        db_file = self.database_file()
         loaded_db = False
-        if not self.nodes and not self.relationships and DATABASE_FILE.exists():
+        if not self.nodes and not self.relationships and db_file.exists():
             try:
                 self.read_database()
             except (ValueError, sqlite3.Error, OSError) as error:
-                self.status.set(f"Not imported: could not load {DATABASE_FILE.name} first ({error})")
+                self.status.set(f"Not imported: could not load {db_file.name} first ({error})")
                 return
             loaded_db = True
         person_id = self.automatic_person_id()
@@ -1642,7 +2136,7 @@ class DataTab(ttk.Frame):
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
-        prefix = f"Loaded {DATABASE_FILE.name} into the empty Data tab first. " if loaded_db else ""
+        prefix = f"Loaded {db_file.name} into the empty Data tab first. " if loaded_db else ""
         person_note = "" if person_id is not None else " No Person node found, so no INTERACTION relationships were created."
         self.status.set(
             f"{prefix}Imported {len(occurrences)} bookmarks ({len(bookmarks_by_url)} unique bookmarked URLs): "
@@ -1664,9 +2158,10 @@ class DataTab(ttk.Frame):
     def project_choices_for_import(self):
         """Project nodes for the import dialog dropdown, reading the database if the tab is empty."""
         projects = [n for n in self.nodes if "Project" in n["labels"]]
-        if not projects and not self.nodes and DATABASE_FILE.exists():
+        db_file = self.database_file()
+        if not projects and not self.nodes and db_file.exists():
             try:
-                db_nodes, _ = load_graph(DATABASE_FILE, self.ontology())
+                db_nodes, _ = load_graph(db_file, self.ontology())
                 projects = [n for n in db_nodes if "Project" in n["labels"]]
             except (ValueError, sqlite3.Error, OSError):
                 pass
@@ -1808,12 +2303,13 @@ class DataTab(ttk.Frame):
             self.status.set("No .txt, .md, .docx or .pdf files found in the selection.")
             messagebox.showinfo("Import notes", self.status.get())
             return
+        db_file = self.database_file()
         loaded_db = False
-        if not self.nodes and not self.relationships and DATABASE_FILE.exists():
+        if not self.nodes and not self.relationships and db_file.exists():
             try:
                 self.read_database()
             except (ValueError, sqlite3.Error, OSError) as error:
-                self.status.set(f"Not imported: could not load {DATABASE_FILE.name} first ({error})")
+                self.status.set(f"Not imported: could not load {db_file.name} first ({error})")
                 return
             loaded_db = True
         if project_id is not None:
@@ -1833,7 +2329,7 @@ class DataTab(ttk.Frame):
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
-        prefix = f"Loaded {DATABASE_FILE.name} into the empty Data tab first. " if loaded_db else ""
+        prefix = f"Loaded {db_file.name} into the empty Data tab first. " if loaded_db else ""
         file_word = "file" if len(files) == 1 else "files"
         error_word = "file" if len(errors) == 1 else "files"
         error_note = (
@@ -1918,12 +2414,13 @@ class DataTab(ttk.Frame):
 
     def import_history(self, path):
         visits_by_name, occurrences = parse_history_csv(path)
+        db_file = self.database_file()
         loaded_db = False
-        if not self.nodes and not self.relationships and DATABASE_FILE.exists():
+        if not self.nodes and not self.relationships and db_file.exists():
             try:
                 self.read_database()
             except (ValueError, sqlite3.Error, OSError) as error:
-                self.status.set(f"Not imported: could not load {DATABASE_FILE.name} first ({error})")
+                self.status.set(f"Not imported: could not load {db_file.name} first ({error})")
                 return
             loaded_db = True
         person_id = self.automatic_person_id()
@@ -1933,7 +2430,7 @@ class DataTab(ttk.Frame):
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
-        prefix = f"Loaded {DATABASE_FILE.name} into the empty Data tab first. " if loaded_db else ""
+        prefix = f"Loaded {db_file.name} into the empty Data tab first. " if loaded_db else ""
         person_note = "" if person_id is not None else " No Person node found, so no INTERACTION relationships were created."
         self.status.set(
             f"{prefix}Imported {len(occurrences)} visits ({len(visits_by_name)} unique resource names): "
@@ -1942,27 +2439,32 @@ class DataTab(ttk.Frame):
         )
 
     def save_to_database(self):
+        db_file = self.database_file()
         try:
             self.validate_data()
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            save_graph(DATABASE_FILE, self.nodes, self.relationships, self.ontology())
+            db_file.parent.mkdir(parents=True, exist_ok=True)
+            save_graph(db_file, self.nodes, self.relationships, self.ontology())
         except (ValueError, sqlite3.Error, OSError) as error:
             self.status.set(f"Not saved: {error}")
             return
         self.saved_data = copy.deepcopy((self.nodes, self.relationships))
-        self.status.set(f"Saved {len(self.nodes)} nodes and {len(self.relationships)} relationships to {DATABASE_FILE.name}")
+        if hasattr(self.app, "set_active_database"):
+            self.app.set_active_database(db_file)
+        self.status.set(f"Saved {len(self.nodes)} nodes and {len(self.relationships)} relationships to {db_file.name}")
 
-    def read_database(self):
-        self.nodes, self.relationships = load_graph(DATABASE_FILE, self.ontology())
+    def read_database(self, path=None):
+        db_file = Path(path) if path is not None else self.database_file()
+        self.nodes, self.relationships = load_graph(db_file, self.ontology())
         self.next_id = max((int(node["id"][1:]) for node in self.nodes), default=0) + 1
         self.saved_data = copy.deepcopy((self.nodes, self.relationships))
 
     def load_from_database(self):
-        if not DATABASE_FILE.exists():
-            self.status.set(f"{DATABASE_FILE.name} does not exist yet")
+        db_file = self.database_file()
+        if not db_file.exists():
+            self.status.set(f"{db_file.name} does not exist yet")
             return
         if (self.nodes or self.relationships) and not messagebox.askyesno(
-            "Load from database", "Replace the data listed in this tab with the database content?"
+            "Load from database", f"Replace the data listed in this tab with the content of {db_file.name}?"
         ):
             return
         try:
@@ -1971,51 +2473,83 @@ class DataTab(ttk.Frame):
             self.status.set(f"Not loaded: {error}")
             return
         self.refresh_tree()
-        self.status.set(f"Loaded {len(self.nodes)} nodes and {len(self.relationships)} relationships from {DATABASE_FILE.name}")
+        self.status.set(f"Loaded {len(self.nodes)} nodes and {len(self.relationships)} relationships from {db_file.name}")
         self.cancel_editing()
 
 
 class SettingsTab(ttk.Frame):
-    """Choose the owner (primary user) Person, or the app default, used for relationships."""
+    """Choose the owner (Person or App) and optionally assign/load databases per owner."""
 
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
         self.status = tk.StringVar(value="")
         self.current_owner_text = tk.StringVar(value="")
+        self.active_db_text = tk.StringVar(value="")
         self.existing_var = tk.StringVar(value="")
+        self.owner_db_var = tk.StringVar(value="")
+        self.load_db_var = tk.StringVar(value=str(getattr(app, "database_path", gui_default_db())))
         self.existing_map = {}
+        self.existing_by_name = {}
         self.new_person_entries = {}
 
         header = ttk.Frame(self)
-        header.pack(fill="x", padx=12, pady=(12, 4))
-        ttk.Label(header, text="Owner (primary user)", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        header.pack(fill="x", padx=12, pady=(8, 2))
+        ttk.Label(header, text="Owner (primary user) and database", font=("Segoe UI", 11, "bold")).pack(anchor="w")
         ttk.Label(
             header,
-            text="When a Person is the owner, that Person is used as the Person in all relationships created automatically "
-            "by imports (browsing history visits, Firefox bookmarked edges, note last-modified edges) and pre-selected for "
-            "Person in suggested relationships and new relationship forms.\n"
-            "Setting the owner to App uses the app default (the first Person node in the graph for automatic relationships).",
-            wraplength=900,
+            text="The owner Person is used for automatic import relationships and pre-selected in suggested relationships. "
+            "If an owner has a database assigned below, switching to that owner also switches to their database.",
+            wraplength=930,
             justify="left",
-        ).pack(anchor="w", pady=(4, 4))
-        ttk.Label(header, textvariable=self.current_owner_text, font=("Segoe UI", 10, "bold"), wraplength=900, justify="left").pack(anchor="w", pady=(2, 4))
-        self.set_app_button = ttk.Button(header, text="Set owner to App (default)", command=self.set_app_owner)
-        self.set_app_button.pack(anchor="w", pady=(2, 4))
+        ).pack(anchor="w", pady=(2, 4))
+        owner_row = ttk.Frame(header)
+        owner_row.pack(fill="x", pady=(2, 2))
+        ttk.Label(owner_row, textvariable=self.current_owner_text, font=("Segoe UI", 10, "bold"), wraplength=650, justify="left").pack(side="left", fill="x", expand=True)
+        self.set_app_button = ttk.Button(owner_row, text="Set owner to App (default)", command=self.set_app_owner)
+        self.set_app_button.pack(side="left", padx=(8, 0))
+        ttk.Label(header, textvariable=self.active_db_text, wraplength=930, justify="left").pack(anchor="w", pady=(2, 2))
 
-        existing_box = ttk.LabelFrame(self, text="Set an existing Person as owner (primary user)", padding=8)
-        existing_box.pack(fill="x", padx=12, pady=6)
+        existing_box = ttk.LabelFrame(self, text="Set an existing Person as owner (primary user)", padding=6)
+        existing_box.pack(fill="x", padx=12, pady=4)
         ttk.Label(existing_box, text="Existing Person:").grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.existing_combo = ttk.Combobox(
-            existing_box, textvariable=self.existing_var, state="readonly", width=52
+            existing_box, textvariable=self.existing_var, state="readonly", width=46
         )
         self.existing_combo.grid(row=0, column=1, sticky="w")
         self.set_existing_button = ttk.Button(existing_box, text="Set as owner", command=self.set_existing_owner)
         self.set_existing_button.grid(row=0, column=2, sticky="w", padx=(10, 4))
         ttk.Button(existing_box, text="Refresh list", command=self.refresh).grid(row=0, column=3, sticky="w")
 
-        new_box = ttk.LabelFrame(self, text="Create a new Person and set them as owner at the same time", padding=8)
-        new_box.pack(fill="x", padx=12, pady=6)
+        owner_db_box = ttk.LabelFrame(self, text="Database assigned to current owner", padding=6)
+        owner_db_box.pack(fill="x", padx=12, pady=4)
+        ttk.Label(owner_db_box, text="Database file:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.owner_db_entry = ttk.Entry(owner_db_box, textvariable=self.owner_db_var, width=44)
+        self.owner_db_entry.grid(row=0, column=1, sticky="w")
+        self.browse_owner_db_button = ttk.Button(owner_db_box, text="Browse...", command=self.browse_owner_database)
+        self.browse_owner_db_button.grid(row=0, column=2, sticky="w", padx=(6, 4))
+        self.assign_db_button = ttk.Button(owner_db_box, text="Assign to owner", command=self.assign_database_to_owner)
+        self.assign_db_button.grid(row=0, column=3, sticky="w", padx=(4, 4))
+        self.clear_owner_db_button = ttk.Button(owner_db_box, text="Clear assignment", command=self.clear_owner_database)
+        self.clear_owner_db_button.grid(row=0, column=4, sticky="w", padx=(4, 0))
+        ttk.Label(
+            owner_db_box,
+            text="Leave unassigned to keep the current database when switching to this owner.",
+            wraplength=920,
+        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
+
+        load_db_box = ttk.LabelFrame(self, text="Load a database from Settings (optional — does not change owner or assignments)", padding=6)
+        load_db_box.pack(fill="x", padx=12, pady=4)
+        ttk.Label(load_db_box, text="Database file:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.load_db_entry = ttk.Entry(load_db_box, textvariable=self.load_db_var, width=44)
+        self.load_db_entry.grid(row=0, column=1, sticky="w")
+        self.browse_load_db_button = ttk.Button(load_db_box, text="Browse...", command=self.browse_load_database)
+        self.browse_load_db_button.grid(row=0, column=2, sticky="w", padx=(6, 4))
+        self.load_db_button = ttk.Button(load_db_box, text="Load database", command=self.load_database_from_settings)
+        self.load_db_button.grid(row=0, column=3, sticky="w", padx=(6, 0))
+
+        new_box = ttk.LabelFrame(self, text="Create a new Person and set them as owner at the same time", padding=6)
+        new_box.pack(fill="x", padx=12, pady=4)
         self.new_person_frame = ttk.Frame(new_box)
         self.new_person_frame.pack(anchor="w", fill="x")
         self.person_props_signature = None
@@ -2024,9 +2558,9 @@ class SettingsTab(ttk.Frame):
         self.create_person_button = ttk.Button(
             new_box, text="Create Person and set as owner", command=self.create_person_owner
         )
-        self.create_person_button.pack(anchor="w", pady=(8, 2))
+        self.create_person_button.pack(anchor="w", pady=(6, 0))
 
-        ttk.Label(self, textvariable=self.status, anchor="w", wraplength=920, justify="left").pack(fill="x", padx=12, pady=8)
+        ttk.Label(self, textvariable=self.status, anchor="w", wraplength=930, justify="left").pack(fill="x", padx=12, pady=(4, 6))
         self.refresh()
 
     def build_new_person_form(self):
@@ -2037,9 +2571,21 @@ class SettingsTab(ttk.Frame):
         self.person_props_signature = tuple((p.name, p.type, p.required) for p in person_props)
         for child in self.new_person_frame.winfo_children():
             child.destroy()
-        self.new_person_entries = self.app.data_tab.make_property_entries(
-            self.new_person_frame, person_props, {}
-        )
+        self.new_person_entries = {}
+        frame = self.new_person_frame
+        for pair_index in range(0, len(person_props), 2):
+            grid_row = pair_index // 2
+            for offset, prop in enumerate(person_props[pair_index:pair_index + 2]):
+                col = offset * 2
+                label_text = prop.name + ("*" if prop.required else "")
+                ttk.Label(frame, text=label_text).grid(row=grid_row, column=col, sticky="w", padx=(0 if offset == 0 else 16, 6), pady=2)
+                variable = tk.StringVar(value="")
+                if prop.choices:
+                    widget = ttk.Combobox(frame, textvariable=variable, values=list(prop.choices), width=26)
+                else:
+                    widget = ttk.Entry(frame, textvariable=variable, width=28)
+                widget.grid(row=grid_row, column=col + 1, sticky="w", pady=2)
+                self.new_person_entries[prop.name] = (variable, prop)
 
     def persist_owner(self):
         try:
@@ -2049,69 +2595,199 @@ class SettingsTab(ttk.Frame):
             return f" (Warning: could not save settings file: {error})"
 
     def person_candidates(self):
-        """Person nodes to offer in the existing-Person dropdown (Data tab, or database if Data tab is empty)."""
+        """Person nodes from the Data tab plus known databases (deduplicated by Person name)."""
         dt = self.app.data_tab
-        if dt.nodes:
-            return [n for n in dt.nodes if "Person" in n["labels"]]
-        if DATABASE_FILE.exists():
+        candidates = [n for n in dt.nodes if "Person" in n["labels"]]
+        seen_names = {str(n["props"].get("name") or "") for n in candidates}
+        db_paths = []
+        for value in list(getattr(self.app, "owner_databases", {}).values()) + [str(dt.database_file()), str(DATABASE_FILE)]:
+            if value and value not in db_paths:
+                db_paths.append(value)
+        for value in db_paths:
+            path = Path(value)
+            if not path.exists():
+                continue
             try:
-                return load_persons(DATABASE_FILE, dt.ontology())
+                db_persons = load_persons(path, dt.ontology())
             except (ValueError, sqlite3.Error, OSError):
-                return []
-        return []
+                continue
+            for n in db_persons:
+                pname = str(n["props"].get("name") or "")
+                if pname and pname not in seen_names:
+                    candidates.append(n)
+                    seen_names.add(pname)
+        return candidates
+
+    def find_person_in_data_tab(self, name):
+        return next(
+            (n for n in self.app.data_tab.nodes if "Person" in n["labels"] and n["props"].get("name") == name),
+            None,
+        )
 
     def ensure_person_loaded(self, name):
-        """Return the owner Person node in DataTab.nodes, loading graph.db first if DataTab is empty."""
+        """Return the owner Person node in DataTab.nodes, reading the active database if DataTab is empty."""
+        found = self.find_person_in_data_tab(name)
         dt = self.app.data_tab
-        found = next(
-            (n for n in dt.nodes if "Person" in n["labels"] and n["props"].get("name") == name), None
-        )
-        if found is None and not dt.nodes and DATABASE_FILE.exists():
-            try:
-                dt.read_database()
-            except (ValueError, sqlite3.Error, OSError):
-                return None
-            dt.refresh_tree()
-            if dt.editing is not None or dt.entries:
-                dt.cancel_editing()
-            found = next(
-                (n for n in dt.nodes if "Person" in n["labels"] and n["props"].get("name") == name), None
-            )
+        db_file = dt.database_file()
+        if found is None and not dt.nodes and db_file.exists():
+            if self.app.switch_database(db_file, confirm=True, allow_create=False):
+                found = self.find_person_in_data_tab(name)
         return found
 
     def apply_owner_to_data_tab(self):
         dt = self.app.data_tab
         dt.refresh_suggestions()
+        if getattr(dt, "quick_active", None) is not None:
+            dt.refresh_quick_suggestions(preserve=True, prefer_owner=True)
         if dt.kind.get() == "relationship" and dt.editing is None:
             dt.on_rel_change()
+
+    def switch_to_owner_database_if_set(self, target_owner):
+        """Switch active database if target_owner has an assigned DB. Returns (ok, db_note)."""
+        assigned = self.app.owner_database(target_owner)
+        if assigned is None:
+            return True, ""
+        current = Path(self.app.database_path)
+        dt = self.app.data_tab
+        if assigned == current and dt.nodes:
+            return True, f" Using their assigned database {assigned.name} (already active)."
+        if not self.app.switch_database(assigned, confirm=True, allow_create=True):
+            return False, ""
+        if assigned.exists():
+            return True, f" Switched database to {assigned.name}."
+        return True, f" Set active database to {assigned.name} (not created yet — use Save to database to create it)."
 
     def set_existing_owner(self):
         chosen = self.existing_map.get(self.existing_var.get())
         if chosen is None:
+            text = self.existing_var.get()
+            short = text.split(": ", 1)[1].split(" (")[0] if ": " in text else text
+            current_title = self.existing_by_name.get(short)
+            if current_title is not None:
+                chosen = self.existing_map[current_title]
+        if chosen is None:
             self.status.set("Select an existing Person from the dropdown to set as owner.")
             return
         name = str(chosen["props"].get("name") or "").strip()
-        node = self.ensure_person_loaded(name)
-        if node is None:
-            self.status.set(f"Person '{name}' could not be found in the Data tab or {DATABASE_FILE.name}.")
+        new_owner = {"type": "person", "name": name}
+        ok, db_note = self.switch_to_owner_database_if_set(new_owner)
+        if not ok:
+            self.status.set(f"Owner not changed to {name}: database switch was cancelled or failed.")
+            self.app.data_tab.status.set(self.status.get())
             return
-        self.app.owner = {"type": "person", "name": node["props"]["name"]}
+
+        self.app.owner = new_owner
         warn = self.persist_owner()
+        node = self.find_person_in_data_tab(name)
+        if node is None:
+            node = self.ensure_person_loaded(name)
         self.apply_owner_to_data_tab()
         self.refresh()
-        self.existing_var.set(self.app.data_tab.node_title(node))
-        msg = f"Set {node['props']['name']} as owner (primary user)."
-        self.status.set(msg + " Used for automatically created relationships and pre-selected in suggestions." + warn)
+        if node is not None:
+            self.existing_var.set(self.app.data_tab.node_title(node))
+            person_note = " Used for automatically created relationships and pre-selected in suggestions."
+        else:
+            db_name = Path(self.app.database_path).name
+            person_note = f" Note: no Person named '{name}' is in {db_name}; automatic relationships use this Person once their node is loaded (or assign their database above)."
+        if not db_note:
+            db_note = f" Database kept as {Path(self.app.database_path).name}."
+        msg = f"Set {name} as owner (primary user)." + db_note + person_note
+        self.status.set(msg + warn)
         self.app.data_tab.status.set(msg)
 
     def set_app_owner(self):
-        self.app.owner = {"type": "app"}
+        new_owner = {"type": "app"}
+        ok, db_note = self.switch_to_owner_database_if_set(new_owner)
+        if not ok:
+            self.status.set("Owner not changed to App: database switch was cancelled or failed.")
+            self.app.data_tab.status.set(self.status.get())
+            return
+        self.app.owner = new_owner
         warn = self.persist_owner()
-        self.app.data_tab.refresh_suggestions()
         self.apply_owner_to_data_tab()
         self.refresh()
-        self.status.set("Owner set to App (default). Automatic relationships use the first Person node in the graph." + warn)
-        self.app.data_tab.status.set("Owner set to App (default).")
+        if not db_note:
+            db_note = f" Database kept as {Path(self.app.database_path).name}."
+        msg = f"Owner set to App (default — automatic relationships use the first Person node in the graph).{db_note}"
+        self.status.set(msg + warn)
+        self.app.data_tab.status.set(f"Owner set to App (default).{db_note}")
+
+    def browse_owner_database(self):
+        path = filedialog.askopenfilename(
+            title="Select database to assign to current owner",
+            initialdir=str(Path(self.app.database_path).parent),
+            filetypes=[("SQLite database", "*.db"), ("SQLite files", "*.sqlite *.sqlite3"), ("All files", "*.*")],
+        )
+        if path:
+            self.owner_db_var.set(path)
+
+    def browse_load_database(self):
+        path = filedialog.askopenfilename(
+            title="Select database to load",
+            initialdir=str(Path(self.app.database_path).parent),
+            filetypes=[("SQLite database", "*.db"), ("SQLite files", "*.sqlite *.sqlite3"), ("All files", "*.*")],
+        )
+        if path:
+            self.load_db_var.set(path)
+
+    def clean_db_path_text(self, text):
+        text = text.strip()
+        if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+            text = text[1:-1].strip()
+        return Path(text).expanduser().resolve() if text else None
+
+    def assign_database_to_owner(self):
+        path = self.clean_db_path_text(self.owner_db_var.get())
+        if path is None:
+            self.status.set("Enter or browse for a database file to assign to the current owner.")
+            return
+        if path.is_dir():
+            self.status.set(f"Cannot assign {path}: it is a folder, not a database file.")
+            return
+        if path != Path(self.app.database_path):
+            if not self.app.switch_database(path, confirm=True, allow_create=True):
+                self.status.set(f"Database not assigned: switching to {path.name} was cancelled or failed.")
+                return
+        warn = self.app.assign_owner_database(self.app.owner, path)
+        self.refresh()
+        msg = (
+            f"Assigned database {path} to owner {owner_label(self.app.owner)}. "
+            "Switching to this owner will automatically switch to this database."
+        )
+        self.status.set(msg + warn)
+        self.app.data_tab.status.set(msg)
+
+    def clear_owner_database(self):
+        had = self.app.owner_database(self.app.owner) is not None
+        warn = self.app.clear_owner_database(self.app.owner)
+        self.refresh()
+        if had:
+            msg = (
+                f"Removed database assignment for owner {owner_label(self.app.owner)}. "
+                "Switching to this owner will now keep the current database (or use Load database below)."
+            )
+        else:
+            msg = f"Owner {owner_label(self.app.owner)} had no database assigned."
+        self.status.set(msg + warn)
+        self.app.data_tab.status.set(msg)
+
+    def load_database_from_settings(self):
+        path = self.clean_db_path_text(self.load_db_var.get())
+        if path is None:
+            self.status.set("Enter or browse for a database file to load.")
+            return
+        if not self.app.switch_database(path, confirm=True, allow_create=False):
+            self.status.set(f"Database not loaded from {path}.")
+            return
+        dt = self.app.data_tab
+        self.load_db_var.set(str(path))
+        self.refresh()
+        msg = (
+            f"Loaded database {path} ({len(dt.nodes)} nodes, {len(dt.relationships)} relationships) from Settings. "
+            f"Owner remains {owner_label(self.app.owner)}; owner database assignments are unchanged."
+        )
+        self.status.set(msg)
+        dt.status.set(msg)
 
     def create_person_owner(self):
         dt = self.app.data_tab
@@ -2153,12 +2829,17 @@ class SettingsTab(ttk.Frame):
             variable.set("")
         self.refresh()
         self.existing_var.set(dt.node_title(node))
+        db_file = dt.database_file()
         msg = (
             f"Created Person '{props['name']}' ({identifier}) and set as owner. "
-            f"Use Save to database in the Data tab to keep this new Person in {DATABASE_FILE.name}." + warn
+            f"Use Save to database in the Data tab to keep this new Person in {db_file.name}. "
+            "You can also assign a database to them above." + warn
         )
         self.status.set(msg)
         dt.status.set(msg)
+
+    def refresh_active_database_label(self):
+        self.active_db_text.set(f"Active database: {getattr(self.app, 'database_path', gui_default_db())}")
 
     def refresh(self):
         try:
@@ -2172,24 +2853,37 @@ class SettingsTab(ttk.Frame):
         dt = self.app.data_tab
         previous = self.existing_var.get()
         self.existing_map = {dt.node_title(n): n for n in candidates}
+        self.existing_by_name = {}
+        for title, candidate in self.existing_map.items():
+            pname = str(candidate["props"].get("name") or "")
+            if pname and pname not in self.existing_by_name:
+                self.existing_by_name[pname] = title
         values = list(self.existing_map)
         self.existing_combo.configure(values=values, state="readonly" if values else "disabled")
+        self.refresh_active_database_label()
 
         owner = getattr(self.app, "owner", None) or {"type": "app"}
+        assigned = self.app.owner_database(owner)
+        self.owner_db_var.set(str(assigned) if assigned is not None else "")
+
         if owner.get("type") == "person":
             name = owner.get("name")
             current_owner_titles = [
                 dt.node_title(n) for n in candidates if n["props"].get("name") == name
             ]
             in_dt = self.app.data_tab.owner_person_node() is not None
-            location_note = "" if in_dt else " (load from database in the Data tab or import first)"
-            self.current_owner_text.set(f"Current owner: {name} (Person, primary user){location_note}")
+            location_note = "" if in_dt else " (Person node not in current database)"
+            self.current_owner_text.set(f"Current owner: {name} (Person){location_note}")
             if previous not in self.existing_map:
                 self.existing_var.set(current_owner_titles[0] if current_owner_titles else "")
         else:
-            self.current_owner_text.set("Current owner: App (default — first Person in the graph for automatic relationships)")
+            self.current_owner_text.set("Current owner: App (default)")
             if previous not in self.existing_map:
                 self.existing_var.set(values[0] if values else "")
+
+
+def gui_default_db():
+    return DATABASE_FILE
 
 
 class App(tk.Tk):
@@ -2199,6 +2893,9 @@ class App(tk.Tk):
         self.geometry("1000x680")
         self.ontology = Ontology(NODE_TYPES, RELATIONSHIP_TYPES)
         self.owner = load_owner(SETTINGS_FILE)
+        self.owner_databases = load_owner_databases(SETTINGS_FILE)
+        self.database_path = self.resolve_initial_database()
+        self.active_db_var = tk.StringVar(value=f"Active database: {self.database_path}")
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
         self.editor_tab = EditorTab(self.notebook, self)
@@ -2209,6 +2906,116 @@ class App(tk.Tk):
         self.notebook.add(self.settings_tab, text="Settings")
         self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_change)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.load_startup_database()
+
+    def owner_database(self, owner=None):
+        """Return the assigned database Path for an owner (default: current owner), or None."""
+        value = (self.owner_databases or {}).get(owner_key(owner or self.owner))
+        return Path(value) if value else None
+
+    def assign_owner_database(self, owner, path):
+        self.owner_databases[owner_key(owner)] = str(Path(path))
+        try:
+            save_settings(SETTINGS_FILE, {"owner_databases": self.owner_databases})
+            return ""
+        except OSError as error:
+            return f" (Warning: could not save settings file: {error})"
+
+    def clear_owner_database(self, owner):
+        self.owner_databases.pop(owner_key(owner), None)
+        try:
+            save_settings(SETTINGS_FILE, {"owner_databases": self.owner_databases})
+            return ""
+        except OSError as error:
+            return f" (Warning: could not save settings file: {error})"
+
+    def set_active_database(self, path, persist=True):
+        self.database_path = Path(path)
+        if hasattr(self, "active_db_var"):
+            self.active_db_var.set(f"Active database: {self.database_path}")
+        if persist:
+            try:
+                save_settings(SETTINGS_FILE, {"active_database": str(self.database_path)})
+            except OSError:
+                pass
+
+    def resolve_initial_database(self):
+        """Startup database: owner's assigned DB if set and present, else last active DB, else default graph.db."""
+        assigned = self.owner_database(self.owner)
+        if assigned is not None and assigned.exists():
+            return assigned
+        saved_active = load_settings(SETTINGS_FILE).get("active_database")
+        if isinstance(saved_active, str) and saved_active.strip():
+            candidate = Path(saved_active.strip())
+            if candidate.exists():
+                return candidate
+        if assigned is not None:
+            return assigned
+        return Path(DATABASE_FILE)
+
+    def switch_database(self, path, confirm=True, allow_create=False):
+        """Atomically switch active database and load it into the Data tab.
+
+        Returns True on success, False if cancelled or the file could not be read.
+        When allow_create is True and path does not exist yet, switches to an empty Data tab
+        and a new database will be written on Save to database.
+        """
+        dt = self.data_tab
+        path = Path(path)
+        if path.is_dir():
+            messagebox.showerror("Load database", f"{path} is a folder, not a database file.")
+            return False
+        if path.exists():
+            try:
+                nodes, relationships = load_graph(path, dt.ontology())
+            except (ValueError, sqlite3.Error, OSError) as error:
+                messagebox.showerror("Load database", f"Could not load {path}:\n{error}")
+                dt.status.set(f"Not loaded: could not read {path.name} ({error})")
+                return False
+            next_id = max((int(n["id"][1:]) for n in nodes), default=0) + 1
+        else:
+            if not allow_create:
+                messagebox.showerror("Load database", f"Database file does not exist:\n{path}")
+                dt.status.set(f"Not loaded: {path.name} does not exist")
+                return False
+            nodes, relationships, next_id = [], [], 1
+
+        if confirm and dt.has_unsaved_changes() and not messagebox.askyesno(
+            "Switch database",
+            f"Switch to database {path}?\nUnsaved changes in the Data tab will be lost.",
+        ):
+            dt.status.set("Database switch cancelled.")
+            return False
+
+        dt.nodes = nodes
+        dt.relationships = relationships
+        dt.next_id = next_id
+        dt.saved_data = copy.deepcopy((nodes, relationships))
+        dt.filter_label = None
+        dt.filter_var.set("All")
+        dt.selected_labels = []
+        dt.cancel_editing()
+        dt.refresh_tree()
+        if getattr(dt, "quick_active", None) is not None:
+            dt.refresh_quick_suggestions(preserve=False)
+        self.set_active_database(path)
+        dt.status.set(f"Loaded {len(nodes)} nodes and {len(relationships)} relationships from {path}")
+        if getattr(self, "settings_tab", None) is not None:
+            self.settings_tab.refresh_active_database_label()
+        return True
+
+    def load_startup_database(self):
+        """Automatically load the active database into the Data tab when the app opens."""
+        db_file = self.database_path
+        if not self.switch_database(db_file, confirm=False, allow_create=True):
+            return False
+        self.data_tab.status.set(
+            f"Automatically loaded {len(self.data_tab.nodes)} nodes and {len(self.data_tab.relationships)} "
+            f"relationships from {db_file}"
+            if db_file.exists()
+            else f"Database {db_file} does not exist yet. Save to database will create it, or load another in Settings."
+        )
+        return True
 
     def on_tab_change(self, event=None):
         selected = self.notebook.select()
