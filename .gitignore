@@ -7,6 +7,7 @@ data/*.db
 data/*.db-journal
 data/*.sqlite
 data/*.sqlite3
+data/settings.json
 
 # Old backups
 logs/
