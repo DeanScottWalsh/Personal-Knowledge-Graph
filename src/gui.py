@@ -997,6 +997,13 @@ class DataTab(ttk.Frame):
         self.to_choice = tk.StringVar()
         self.status = tk.StringVar()
         self.saved_data = ([], [])
+        # Lazy view: only non-Resource nodes are listed at first; clicking a node reveals
+        # its relationships and the nodes on the other end. Load full database shows all.
+        self.lazy_view = False
+        self.expanded_node_ids = set()
+        self.shown_node_ids = set()
+        self.extra_shown_relationships = []
+        self._suspend_tree_select = False
 
         self.canvas = tk.Canvas(self, highlightthickness=0)
         self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
@@ -1131,7 +1138,7 @@ class DataTab(ttk.Frame):
         buttons = ttk.Frame(self.content)
         buttons.pack(fill="x", padx=8, pady=4)
         ttk.Button(buttons, text="Delete selected", command=self.delete_selected).pack(side="left")
-        ttk.Button(buttons, text="Load from database", command=self.load_from_database).pack(side="left", padx=(8, 8))
+        ttk.Button(buttons, text="Load full database", command=self.load_from_database).pack(side="left", padx=(8, 8))
         ttk.Button(buttons, text="Save to database", command=self.save_to_database).pack(side="left")
         if hasattr(self.app, "active_db_var"):
             ttk.Label(buttons, textvariable=self.app.active_db_var, wraplength=520, justify="right").pack(side="right", padx=(12, 0))
@@ -1366,6 +1373,7 @@ class DataTab(ttk.Frame):
             self.status.set(f"Node not added: {error}")
             return
 
+        node_ids_before, rel_ids_before = self.visible_snapshot()
         identifier = f"n{self.next_id}"
         self.next_id += 1
         self.nodes.append({"id": identifier, "labels": (label,), "props": props})
@@ -1374,6 +1382,7 @@ class DataTab(ttk.Frame):
                 self.relationships.append({"source": identifier, "type": rt.name, "target": other_id, "props": rel_props})
             else:
                 self.relationships.append({"source": other_id, "type": rt.name, "target": identifier, "props": rel_props})
+        self.mark_new_items_visible(node_ids_before, rel_ids_before)
         ticked = index == self.quick_active and any(
             item["enabled"].get() for item in self.quick_suggestion_items
         )
@@ -1609,6 +1618,7 @@ class DataTab(ttk.Frame):
                         f"(already used by {self.node_title(other)})"
                     )
                     return
+        node_ids_before, rel_ids_before = self.visible_snapshot()
         identifier = f"n{self.next_id}"
         self.next_id += 1
         added_labels = tuple(self.selected_labels)
@@ -1618,6 +1628,7 @@ class DataTab(ttk.Frame):
                 self.relationships.append({"source": identifier, "type": rel_type.name, "target": other_id, "props": rel_props})
             else:
                 self.relationships.append({"source": other_id, "type": rel_type.name, "target": identifier, "props": rel_props})
+        self.mark_new_items_visible(node_ids_before, rel_ids_before)
         self.refresh_tree()
         if suggested:
             self.status.set(f"Added {identifier} with {len(suggested)} relationship(s)")
@@ -1700,6 +1711,8 @@ class DataTab(ttk.Frame):
             except OSError:
                 pass
         self.editing = None
+        if self.lazy_view:
+            self.shown_node_ids.add(node["id"])
         self.refresh_tree()
         self.status.set(f"Saved changes to {self.node_title(node)}")
         self.prop_values = {}
@@ -1815,7 +1828,9 @@ class DataTab(ttk.Frame):
         except ValueError as error:
             self.status.set(f"Relationship not added: {error}")
             return
+        node_ids_before, rel_ids_before = self.visible_snapshot()
         self.relationships.append({"source": from_id, "type": rel_name, "target": to_id, "props": props})
+        self.mark_new_items_visible(node_ids_before, rel_ids_before)
         self.refresh_tree()
         self.status.set(f"Added {from_id} -[{rel_name}]-> {to_id}")
         self.entries = {}
@@ -1843,6 +1858,10 @@ class DataTab(ttk.Frame):
                 return
         rel.update({"source": from_id, "type": rel_name, "target": to_id, "props": props})
         self.editing = None
+        if self.lazy_view:
+            self.shown_node_ids.update((from_id, to_id))
+            if not any(rel is r for r in self.extra_shown_relationships):
+                self.extra_shown_relationships.append(rel)
         self.refresh_tree()
         self.status.set(f"Saved changes to {self.describe_relationship(rel)}")
         self.entries = {}
@@ -1861,40 +1880,57 @@ class DataTab(ttk.Frame):
                 return node
         return None
 
+    def restore_canvas_scroll(self, scroll_top):
+        """Keep the Data page from jumping when a row click rebuilds its widgets."""
+        if not hasattr(self, "canvas"):
+            return
+        self.canvas.update_idletasks()
+        bbox = self.canvas.bbox("all")
+        total_height = (bbox[3] - bbox[1]) if bbox else self.content.winfo_height()
+        if total_height > 0:
+            self.canvas.yview_moveto(max(0.0, scroll_top) / total_height)
+
     def on_item_select(self, event=None):
+        if self._suspend_tree_select:
+            return
         selection = self.tree.selection()
         if not selection:
             return
-        kind, _, ref = selection[-1].partition(":")
-        if kind == "node":
-            node = self.node_by_id(ref)
-            if node is None:
-                return
-            self.editing = ("node", node)
-            self.kind.set("node")
-            self.entries = {}
-            self.selected_labels = list(node["labels"])
-            self.prop_values = {name: format_value(value) for name, value in node["props"].items()}
-            self.build_form()
-            self.status.set(f"Editing {self.node_title(node)}. Change its values, then choose Save changes or Cancel.")
-        else:
-            index = int(ref)
-            if index >= len(self.relationships):
-                return
-            rel = self.relationships[index]
-            self.editing = ("relationship", rel)
-            self.kind.set("relationship")
-            self.entries = {}
-            self.rel_prop_values = {name: format_value(value) for name, value in rel["props"].items()}
-            self.from_choice.set(self.node_title(self.node_by_id(rel["source"])))
-            self.to_choice.set(self.node_title(self.node_by_id(rel["target"])))
-            self.rel_index = self.relationship_index(rel)
-            if self.rel_index is None:
-                self.cancel_editing()
-                self.status.set(f"{self.describe_relationship(rel)} is not allowed by the current ontology, so it cannot be edited")
-                return
-            self.build_form()
-            self.status.set(f"Editing {self.describe_relationship(rel)}. Change its values, then choose Save changes or Cancel.")
+        scroll_top = self.canvas.canvasy(0)
+        try:
+            kind, _, ref = selection[-1].partition(":")
+            if kind == "node":
+                node = self.node_by_id(ref)
+                if node is None:
+                    return
+                self.editing = ("node", node)
+                self.kind.set("node")
+                self.entries = {}
+                self.selected_labels = list(node["labels"])
+                self.prop_values = {name: format_value(value) for name, value in node["props"].items()}
+                self.build_form()
+                self.status.set(f"Editing {self.node_title(node)}. Change its values, then choose Save changes or Cancel.")
+                self.expand_node_for_lazy_view(ref)
+            else:
+                index = int(ref)
+                if index >= len(self.relationships):
+                    return
+                rel = self.relationships[index]
+                self.editing = ("relationship", rel)
+                self.kind.set("relationship")
+                self.entries = {}
+                self.rel_prop_values = {name: format_value(value) for name, value in rel["props"].items()}
+                self.from_choice.set(self.node_title(self.node_by_id(rel["source"])))
+                self.to_choice.set(self.node_title(self.node_by_id(rel["target"])))
+                self.rel_index = self.relationship_index(rel)
+                if self.rel_index is None:
+                    self.cancel_editing()
+                    self.status.set(f"{self.describe_relationship(rel)} is not allowed by the current ontology, so it cannot be edited")
+                    return
+                self.build_form()
+                self.status.set(f"Editing {self.describe_relationship(rel)}. Change its values, then choose Save changes or Cancel.")
+        finally:
+            self.restore_canvas_scroll(scroll_top)
 
     def on_tree_press(self, event):
         self._press_selection = tuple(self.tree.selection())
@@ -1945,27 +1981,132 @@ class DataTab(ttk.Frame):
         value = self.filter_var.get()
         self.filter_label = None if value == "All" else value
         self.refresh_tree()
+        if self.lazy_view and self.filter_label == "Resource" and not self.tree.get_children():
+            self.status.set(
+                "Resources appear when you click a node in the All view that connects to them, "
+                "or use 'Load full database'."
+            )
 
     def on_filter_wheel(self, event):
         self.filter_canvas.xview_scroll(-1 if event.delta > 0 else 1, "units")
 
+    def node_is_shown(self, node):
+        if not self.lazy_view:
+            return True
+        if "Resource" not in node["labels"]:
+            return True
+        return node["id"] in self.shown_node_ids or node["id"] in self.expanded_node_ids
+
+    def relationship_is_shown(self, rel):
+        if not self.lazy_view:
+            return True
+        if rel["source"] in self.expanded_node_ids or rel["target"] in self.expanded_node_ids:
+            return True
+        return any(rel is shown for shown in self.extra_shown_relationships)
+
+    def set_lazy_view(self, lazy=True):
+        """Switch between the compact lazy Data view and the full all-rows view."""
+        self.lazy_view = lazy
+        self.expanded_node_ids.clear()
+        self.shown_node_ids.clear()
+        self.extra_shown_relationships.clear()
+        if hasattr(self, "data_label"):
+            if lazy:
+                self.data_label.configure(
+                    text="Data (click a node to show its relationships and linked resources and open editor above):"
+                )
+            else:
+                self.data_label.configure(text="Data (click a row to load it into the form for editing):")
+
+    def expand_node_for_lazy_view(self, node_id):
+        """When a node is clicked in lazy view, show its relationships and linked nodes."""
+        if not self.lazy_view or node_id in self.expanded_node_ids:
+            return
+        self.expanded_node_ids.add(node_id)
+        node = self.node_by_id(node_id)
+        if node is None:
+            return
+        rels = self.relationships_of(node)
+        for rel in rels:
+            self.shown_node_ids.add(rel["source"])
+            self.shown_node_ids.add(rel["target"])
+        if not rels:
+            return
+        was_suspended = self._suspend_tree_select
+        self._suspend_tree_select = True
+        try:
+            self.refresh_tree()
+            iid = f"node:{node_id}"
+            if self.tree.exists(iid):
+                self.tree.selection_set(iid)
+                self.tree.focus(iid)
+                self.tree.see(iid)
+        finally:
+            self._suspend_tree_select = was_suspended
+
+    def mark_new_items_visible(self, node_ids_before, rel_ids_before):
+        """In lazy view, show nodes and relationships just added/imported by the user."""
+        if not self.lazy_view:
+            return
+        for node in self.nodes:
+            if node["id"] not in node_ids_before:
+                self.shown_node_ids.add(node["id"])
+        for rel in self.relationships:
+            if id(rel) not in rel_ids_before and not any(rel is shown for shown in self.extra_shown_relationships):
+                self.extra_shown_relationships.append(rel)
+                self.shown_node_ids.add(rel["source"])
+                self.shown_node_ids.add(rel["target"])
+
+    def visible_snapshot(self):
+        return {node["id"] for node in self.nodes}, {id(rel) for rel in self.relationships}
+
     def refresh_tree(self):
         if not hasattr(self, "tree"):
             return
-        self.tree.delete(*self.tree.get_children())
+        if self.lazy_view:
+            current_node_ids = {node["id"] for node in self.nodes}
+            self.expanded_node_ids &= current_node_ids
+            self.shown_node_ids &= current_node_ids
+            current_rel_ids = {id(rel) for rel in self.relationships}
+            self.extra_shown_relationships = [
+                rel for rel in self.extra_shown_relationships if id(rel) in current_rel_ids
+            ]
         selected = self.filter_label
-        for node in self.nodes:
-            if selected is not None and selected not in node["labels"]:
-                continue
-            self.tree.insert("", "end", iid=f"node:{node['id']}", values=("Node", self.node_title(node)))
-        for index, rel in enumerate(self.relationships):
-            source = self.node_by_id(rel["source"])
-            target = self.node_by_id(rel["target"])
-            if source is None or target is None:
-                continue
-            if selected is not None and selected not in source["labels"] and selected not in target["labels"]:
-                continue
-            self.tree.insert("", "end", iid=f"rel:{index}", values=("Relationship", self.describe_relationship(rel)))
+        nodes_by_id = {node["id"]: node for node in self.nodes}
+        titles = {}
+
+        def title_of(node):
+            title = titles.get(node["id"])
+            if title is None:
+                title = self.node_title(node)
+                titles[node["id"]] = title
+            return title
+
+        was_suspended = self._suspend_tree_select
+        self._suspend_tree_select = True
+        try:
+            self.tree.delete(*self.tree.get_children())
+            for node in self.nodes:
+                if self.lazy_view and not self.node_is_shown(node):
+                    continue
+                if selected is not None and selected not in node["labels"]:
+                    continue
+                self.tree.insert("", "end", iid=f"node:{node['id']}", values=("Node", title_of(node)))
+            for index, rel in enumerate(self.relationships):
+                if self.lazy_view and not self.relationship_is_shown(rel):
+                    continue
+                source = nodes_by_id.get(rel["source"])
+                target = nodes_by_id.get(rel["target"])
+                if source is None or target is None:
+                    continue
+                if selected is not None and selected not in source["labels"] and selected not in target["labels"]:
+                    continue
+                text = f"{title_of(source)} -[{rel['type']}]-> {title_of(target)}"
+                if rel["props"]:
+                    text += " {" + ", ".join(f"{name}={format_value(value)}" for name, value in rel["props"].items()) + "}"
+                self.tree.insert("", "end", iid=f"rel:{index}", values=("Relationship", text))
+        finally:
+            self._suspend_tree_select = was_suspended
 
     def delete_selected(self):
         selection = self.tree.selection()
@@ -2125,6 +2266,7 @@ class DataTab(ttk.Frame):
                 return
             loaded_db = True
         person_id = self.automatic_person_id()
+        node_ids_before, rel_ids_before = self.visible_snapshot()
         new, updated, unchanged, interactions, self.next_id = merge_firefox_bookmarks(
             self.nodes,
             self.relationships,
@@ -2133,6 +2275,7 @@ class DataTab(ttk.Frame):
             self.next_id,
             person_id=person_id,
         )
+        self.mark_new_items_visible(node_ids_before, rel_ids_before)
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
@@ -2317,6 +2460,7 @@ class DataTab(ttk.Frame):
             if project_node is None or "Project" not in project_node["labels"]:
                 raise ValueError(f"Project node '{project_id}' was not found in the Data tab")
         person_id = self.automatic_person_id()
+        node_ids_before, rel_ids_before = self.visible_snapshot()
         new, updated, unchanged, self.next_id, errors, info = merge_note_files(
             self.nodes,
             files,
@@ -2326,6 +2470,7 @@ class DataTab(ttk.Frame):
             person_id=person_id,
             project_ids=[project_id] if project_id else None,
         )
+        self.mark_new_items_visible(node_ids_before, rel_ids_before)
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
@@ -2377,6 +2522,7 @@ class DataTab(ttk.Frame):
             )
             return
         person_id = self.automatic_person_id()
+        node_ids_before, rel_ids_before = self.visible_snapshot()
         try:
             new, updated, unchanged, self.next_id, errors, info = merge_note_files(
                 self.nodes,
@@ -2390,6 +2536,7 @@ class DataTab(ttk.Frame):
         except (OSError, ValueError) as error:
             messagebox.showerror("Import notes", f"Could not import notes from '{folder}': {error}")
             return
+        self.mark_new_items_visible(node_ids_before, rel_ids_before)
         self.refresh_tree()
         file_word = "file" if len(files) == 1 else "files"
         summary = (
@@ -2424,9 +2571,11 @@ class DataTab(ttk.Frame):
                 return
             loaded_db = True
         person_id = self.automatic_person_id()
+        node_ids_before, rel_ids_before = self.visible_snapshot()
         new, updated, interactions, self.next_id = merge_history_visits(
             self.nodes, self.relationships, visits_by_name, occurrences, self.next_id, person_id
         )
+        self.mark_new_items_visible(node_ids_before, rel_ids_before)
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
@@ -2457,24 +2606,41 @@ class DataTab(ttk.Frame):
         self.nodes, self.relationships = load_graph(db_file, self.ontology())
         self.next_id = max((int(node["id"][1:]) for node in self.nodes), default=0) + 1
         self.saved_data = copy.deepcopy((self.nodes, self.relationships))
+        self.expanded_node_ids.clear()
+        self.shown_node_ids.clear()
+        self.extra_shown_relationships.clear()
 
     def load_from_database(self):
         db_file = self.database_file()
         if not db_file.exists():
             self.status.set(f"{db_file.name} does not exist yet")
             return
-        if (self.nodes or self.relationships) and not messagebox.askyesno(
-            "Load from database", f"Replace the data listed in this tab with the content of {db_file.name}?"
+        node_count = len(self.nodes)
+        rel_count = len(self.relationships)
+        messagebox.showwarning(
+            "Load full database",
+            "Loading the full database displays every node and relationship at once. "
+            f"This database has {node_count} nodes and {rel_count} relationships; loading them all "
+            "can take several seconds and make the window temporarily unresponsive.",
+        )
+        if not messagebox.askyesno(
+            "Load full database",
+            f"Load all {node_count} nodes and {rel_count} relationships from {db_file.name}?\n"
+            "Unsaved Data tab changes will be replaced.",
         ):
+            self.status.set("Load full database cancelled.")
             return
         try:
             self.read_database()
         except (ValueError, sqlite3.Error, OSError) as error:
             self.status.set(f"Not loaded: {error}")
             return
-        self.refresh_tree()
-        self.status.set(f"Loaded {len(self.nodes)} nodes and {len(self.relationships)} relationships from {db_file.name}")
+        self.set_lazy_view(False)
         self.cancel_editing()
+        self.refresh_tree()
+        self.status.set(
+            f"Loaded full database: {len(self.nodes)} nodes and {len(self.relationships)} relationships from {db_file.name}"
+        )
 
 
 class SettingsTab(ttk.Frame):
@@ -2820,6 +2986,8 @@ class SettingsTab(ttk.Frame):
         dt.next_id += 1
         node = {"id": identifier, "labels": ("Person",), "props": props}
         dt.nodes.append(node)
+        if getattr(dt, "lazy_view", False):
+            dt.shown_node_ids.add(identifier)
         self.app.owner = {"type": "person", "name": props["name"]}
         warn = self.persist_owner()
 
@@ -2994,6 +3162,7 @@ class App(tk.Tk):
         dt.filter_label = None
         dt.filter_var.set("All")
         dt.selected_labels = []
+        dt.set_lazy_view(True)
         dt.cancel_editing()
         dt.refresh_tree()
         if getattr(dt, "quick_active", None) is not None:
@@ -3009,12 +3178,18 @@ class App(tk.Tk):
         db_file = self.database_path
         if not self.switch_database(db_file, confirm=False, allow_create=True):
             return False
-        self.data_tab.status.set(
-            f"Automatically loaded {len(self.data_tab.nodes)} nodes and {len(self.data_tab.relationships)} "
-            f"relationships from {db_file}"
-            if db_file.exists()
-            else f"Database {db_file} does not exist yet. Save to database will create it, or load another in Settings."
-        )
+        dt = self.data_tab
+        if db_file.exists():
+            shown_nodes = sum(1 for iid in dt.tree.get_children() if str(iid).startswith("node:"))
+            dt.status.set(
+                f"Automatically loaded {len(dt.nodes)} nodes and {len(dt.relationships)} relationships from {db_file}. "
+                f"Showing {shown_nodes} nodes — click a node to show its relationships and linked resources, "
+                "or use 'Load full database' for everything."
+            )
+        else:
+            dt.status.set(
+                f"Database {db_file} does not exist yet. Save to database will create it, or load another in Settings."
+            )
         return True
 
     def on_tab_change(self, event=None):
