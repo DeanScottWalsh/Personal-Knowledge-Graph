@@ -135,3 +135,7 @@ The type of a property is kept in the ontology, not in the database, so it can d
 - Old values saved as plain text are converted when they are loaded, if the text fits the new type.
 - A value that does not fit its type is kept as it is, and *Save to database* is refused until you correct it. The message names the item, the property and the value.
 - To correct one, click the item in the Data tab, fix the value and choose *Save changes*. The Ontology tab gives the same warning when you apply a change that existing data does not fit.
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0), see [LICENSE](LICENSE).
