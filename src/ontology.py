@@ -195,7 +195,6 @@ RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
         ("HAS", "Person", "Goal"),
         ("HAS", "Activity", "Goal"),
         ("HAS", "Goal", "Activity"),
-        ("RELATED_TO", "Topic", "Topic"),
         ("RELATED_TO", "Activity", "Activity"),
         ("RELEVANT_TO", "Topic", "Activity"),
         ("ENJOYS", "Person", "Activity"),
@@ -209,6 +208,7 @@ RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
     RelationshipType("ABOUT", "Resource", "Topic", (PropertyDef("origin"),)),
     RelationshipType("BELONGS_TO", "Resource", "Genre", (PropertyDef("origin"),)),
     RelationshipType("PUBLISHED_BY", "Resource", "Resource"),
+    RelationshipType("RELATED_TO", "Topic", "Topic", (PropertyDef("origin"),)),
     RelationshipType("INTERESTED_IN", "Person", "Topic", (PropertyDef("origin"),)),
     RelationshipType("INTERESTED_IN", "Person", "Genre", (PropertyDef("origin"),)),
     RelationshipType(

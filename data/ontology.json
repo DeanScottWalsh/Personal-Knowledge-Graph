@@ -573,6 +573,15 @@
           "high": 100.0,
           "unit": "%",
           "choices": []
+        },
+        {
+          "name": "origin",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
         }
       ]
     },

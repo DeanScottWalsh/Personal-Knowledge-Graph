@@ -96,6 +96,15 @@ HIGH_CONFIDENCE_STRENGTH = 85
 AUTO_APPLY_MIN_DECISIONS = 5
 AUTO_APPLY_ACCEPTANCE_RATE = 0.8
 
+# Existing-topic co-occurrence links (Phase 1.1): two existing topics are RELATED_TO when
+# they share enough linked resources (symmetric overlap) and are semantically similar.
+TOPIC_RELATION_MIN_SHARED = 2
+TOPIC_RELATION_MIN_OVERLAP = 0.35
+TOPIC_RELATION_MIN_JACCARD = 0.20
+TOPIC_RELATION_MIN_SCORE = 0.50
+MAX_NEW_TOPIC_RELATIONS = 15
+RELATION_SUGGESTION_PREFIX = "relation:"
+
 # History cleanup: rejected filtered pages are proposed for deletion (unless linked).
 # Single-view pages with no domain group, and homepages whose root domain has no active
 # group, are only deleted once their last visit is older than this many calendar months.
@@ -1222,6 +1231,18 @@ def _collect_suggestions(proposal):
             target_labels = labels.get(candidate, ())
             if "Topic" in target_labels or "Genre" in target_labels:
                 add(candidate, kind_of(candidate), titles.get(candidate, candidate), False)
+    for rel in proposal.relationships:
+        key = rel.get("suggestion_key")
+        if not key or key in entries:
+            continue
+        source_title = titles.get(rel["source"], rel["source"])
+        target_title = titles.get(rel["target"], rel["target"])
+        entries[key] = {
+            "key": key, "kind": "Related Topic", "new": False, "links": 0,
+            "name": f"{source_title} <-> {target_title}",
+            "label": f"Related Topic: {source_title} <-> {target_title}",
+        }
+        order.append(key)
     if proposal.deletions:
         count = len(proposal.deletions)
         entries[CLEANUP_KEY] = {
@@ -1247,6 +1268,8 @@ def _collect_suggestions(proposal):
     def sort_key(entry):
         if entry["kind"] == "Cleanup":
             return (5, 0, "")
+        if entry["kind"] == "Related Topic":
+            return (4, 0, entry["name"].casefold())
         group = 0 if entry["new"] else 2
         kind = 0 if entry["kind"] == "Topic" else 1
         return (group + kind, 0, entry["name"].casefold())
@@ -1268,6 +1291,10 @@ def remove_suggestion(proposal, key):
     if key == CLEANUP_KEY:
         proposal.deletions = []
         proposal.deletion_stats = {}
+    elif key.startswith(RELATION_SUGGESTION_PREFIX):
+        proposal.relationships = [
+            rel for rel in proposal.relationships if rel.get("suggestion_key") != key
+        ]
     else:
         proposal.new_nodes = [spec for spec in proposal.new_nodes if spec["ref"] != key]
         proposal.relationships = [rel for rel in proposal.relationships if rel["target"] != key]
@@ -1918,6 +1945,21 @@ def _render_report(proposal, titles):
             if proposal.evidence.get(target):
                 lines.append(f"      Evidence: {proposal.evidence[target]}")
             _render_link_lines(lines, rels, titles)
+        lines.append("")
+
+    related_rels = [rel for rel in proposal.relationships if rel["type"] == "RELATED_TO"]
+    if related_rels:
+        lines.append(f"Related topics ({len(related_rels)}):")
+        for rel in related_rels:
+            source_title = titles.get(rel["source"], rel["source"])
+            target_title = titles.get(rel["target"], rel["target"])
+            strength = rel["props"].get("strength")
+            extra = f", strength {strength}" if strength is not None else ""
+            status = "updated" if rel.get("status") == "update" else "new"
+            lines.append(f"  {source_title} -[RELATED_TO]-> {target_title} ({status}{extra})")
+            key = rel.get("suggestion_key")
+            if key and proposal.evidence.get(key):
+                lines.append(f"      Evidence: {proposal.evidence[key]}")
         lines.append("")
 
     interest = [rel for rel in proposal.relationships if rel["type"] == "INTERESTED_IN"]
@@ -2686,6 +2728,55 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
                 return False
         return True
 
+    # -- 5c. Related-topic links from resource co-occurrence between existing topics ----
+    existing_topic_ids = {tid for tid, _, _ in existing_topics}
+    topic_resources = defaultdict(set)
+    for rel in relationships:
+        if rel["type"] == "ABOUT" and rel["target"] in existing_topic_ids:
+            if "Resource" in labels_by_id.get(rel["source"], ()):
+                topic_resources[rel["target"]].add(rel["source"])
+    for source, rel_type, target in final_desired:
+        if rel_type == "ABOUT" and target in existing_topic_ids:
+            topic_resources[target].add(source)
+    topic_names = {tid: name for tid, name, _ in existing_topics}
+    topic_vectors = {tid: vectors[normalised] for tid, _, normalised in existing_topics}
+    ordered_topics = sorted(
+        existing_topic_ids,
+        key=lambda tid: (-len(topic_resources.get(tid, ())), topic_names[tid].casefold(), tid),
+    )
+    relation_candidates = []
+    for index, first in enumerate(ordered_topics):
+        first_set = topic_resources.get(first, set())
+        if len(first_set) < TOPIC_RELATION_MIN_SHARED:
+            continue
+        for second in ordered_topics[index + 1:]:
+            second_set = topic_resources.get(second, set())
+            if len(second_set) < TOPIC_RELATION_MIN_SHARED:
+                continue
+            shared = len(first_set & second_set)
+            if shared < TOPIC_RELATION_MIN_SHARED:
+                continue
+            union = len(first_set | second_set)
+            overlap = shared / min(len(first_set), len(second_set))
+            jaccard = shared / union if union else 0.0
+            if overlap < TOPIC_RELATION_MIN_OVERLAP or jaccard < TOPIC_RELATION_MIN_JACCARD:
+                continue
+            semantic = max(0.0, min(1.0, _dot(topic_vectors[first], topic_vectors[second])))
+            confidence = 0.40 * overlap + 0.30 * jaccard + 0.30 * semantic
+            if confidence < TOPIC_RELATION_MIN_SCORE:
+                continue
+            relation_candidates.append({
+                "source": first, "target": second, "shared": shared, "overlap": overlap,
+                "jaccard": jaccard, "semantic": semantic,
+                "strength": int(round(100 * confidence)),
+            })
+    relation_candidates.sort(key=lambda candidate: (
+        -candidate["strength"], -candidate["shared"],
+        topic_names[candidate["source"]].casefold(), topic_names[candidate["target"]].casefold(),
+    ))
+    relation_candidates = relation_candidates[:MAX_NEW_TOPIC_RELATIONS]
+    stats["topic_relation_candidates"] = len(relation_candidates)
+
     deletions, deletion_stats = _plan_history_cleanup(
         history_profiles, relationships, final_desired, today
     )
@@ -2718,6 +2809,38 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
                 "source": source, "type": rel_type, "target": target,
                 "props": props, "status": "new",
             })
+
+    allowed_related_props = _allowed_rel_props(ontology, "RELATED_TO", "Topic", "Topic")
+    for candidate in relation_candidates:
+        source, target = candidate["source"], candidate["target"]
+        existing_rel = (
+            edge_index.get((source, "RELATED_TO", target))
+            or edge_index.get((target, "RELATED_TO", source))
+        )
+        if existing_rel is not None:
+            if (existing_rel.get("props") or {}).get("origin") != "generated":
+                stats["topic_relations_kept_user"] += 1
+                continue
+            source, target = existing_rel["source"], existing_rel["target"]
+        props = {}
+        if "strength" in allowed_related_props:
+            props["strength"] = int(candidate["strength"])
+        if "origin" in allowed_related_props:
+            props["origin"] = "generated"
+        if existing_rel is not None and props_match(existing_rel.get("props") or {}, props):
+            stats["topic_relations_up_to_date"] += 1
+            continue
+        suggestion_key = f"{RELATION_SUGGESTION_PREFIX}{source}:{target}"
+        proposal.relationships.append({
+            "source": source, "type": "RELATED_TO", "target": target, "props": props,
+            "status": "update" if existing_rel is not None else "new",
+            "suggestion_key": suggestion_key,
+        })
+        evidence_by_key[suggestion_key] = (
+            f"{candidate['shared']} shared resource(s) (overlap {candidate['overlap']:.0%}, "
+            f"name similarity {candidate['semantic']:.0%})"
+        )
+        stats["topic_relations_proposed"] += 1
 
     proposal.new_nodes = new_nodes
     for node_id, props in pending_updates.items():

@@ -38,6 +38,7 @@ ONTOLOGY = Ontology(
         RelationshipType("BELONGS_TO", "Resource", "Genre", (STRENGTH, ORIGIN)),
         RelationshipType("INTERESTED_IN", "Person", "Topic", (STRENGTH, ORIGIN)),
         RelationshipType("INTERESTED_IN", "Person", "Genre", (STRENGTH, ORIGIN)),
+        RelationshipType("RELATED_TO", "Topic", "Topic", (STRENGTH, ORIGIN)),
         RelationshipType("INTERACTION", "Person", "Resource"),
         RelationshipType(
             "FOLLOWS", "Person", "Resource",
@@ -604,6 +605,63 @@ class GenerateTopicsTests(unittest.TestCase):
         rejected = {profile: {"shown": 9, "applied": 4, "removed": 5}}
         self.assertEqual(generate_topics.auto_apply_keys(proposal, rejected), set())
         self.assertEqual(generate_topics.auto_apply_keys(proposal, {}), set())
+
+    def test_related_topics_from_resource_cooccurrence_and_removal(self):
+        nodes, rels = base_graph()
+        nodes += [
+            node(2, ["Topic"], name="Sailing Basics"),
+            node(3, ["Topic"], name="Sailing Knots"),
+            node(4, ["Resource"], name="Sailing Guide", type="bookmark", url="https://example.com/a"),
+            node(5, ["Resource"], name="Sailing Notes", type="bookmark", url="https://example.com/b"),
+        ]
+        for topic_id in ("n2", "n3"):
+            for resource_id in ("n4", "n5"):
+                rels.append({"source": resource_id, "type": "ABOUT", "target": topic_id,
+                             "props": {"strength": 90}})
+        proposal, _ = self.propose(nodes, rels, today=date(2026, 12, 31))
+        related = [rel for rel in proposal.relationships if rel["type"] == "RELATED_TO"]
+        self.assertEqual(len(related), 1)
+        relation = related[0]
+        self.assertEqual((relation["source"], relation["target"]), ("n2", "n3"))
+        self.assertEqual(relation["props"], {"strength": 100, "origin": "generated"})
+        self.assertTrue(relation["suggestion_key"].startswith(generate_topics.RELATION_SUGGESTION_PREFIX))
+        entries = [entry for entry in proposal.suggestions if entry["kind"] == "Related Topic"]
+        self.assertEqual(len(entries), 1)
+        self.assertIn("Sailing Basics <-> Sailing Knots", entries[0]["label"])
+        self.assertIn("2 shared resource(s)", proposal.evidence[relation["suggestion_key"]])
+        self.assertIn("Related topics (1)", proposal.report)
+
+        # Removing the related-topic suggestion removes only that relationship.
+        self.assertTrue(generate_topics.remove_suggestion(proposal, relation["suggestion_key"]))
+        self.assertFalse(any(rel["type"] == "RELATED_TO" for rel in proposal.relationships))
+        self.assertFalse(any(entry["kind"] == "Related Topic" for entry in proposal.suggestions))
+        self.assertNotIn("Related topics (", proposal.report)
+
+        # Applying works and a rerun does not duplicate the generated link.
+        proposal2, _ = self.propose(nodes, rels, today=date(2026, 12, 31))
+        self.assertTrue(any(rel["type"] == "RELATED_TO" for rel in proposal2.relationships))
+        generate_topics.apply_proposal(nodes, rels, 50, proposal2)
+        self.assertTrue(any(rel["type"] == "RELATED_TO" for rel in rels))
+        rerun, _ = self.propose(nodes, rels, today=date(2026, 12, 31))
+        self.assertFalse(any(rel["type"] == "RELATED_TO" for rel in rerun.relationships))
+
+    def test_user_related_topic_link_is_kept(self):
+        nodes, rels = base_graph()
+        nodes += [
+            node(2, ["Topic"], name="Sailing Basics"),
+            node(3, ["Topic"], name="Sailing Knots"),
+            node(4, ["Resource"], name="Sailing Guide", type="bookmark", url="https://example.com/a"),
+            node(5, ["Resource"], name="Sailing Notes", type="bookmark", url="https://example.com/b"),
+        ]
+        for topic_id in ("n2", "n3"):
+            for resource_id in ("n4", "n5"):
+                rels.append({"source": resource_id, "type": "ABOUT", "target": topic_id,
+                             "props": {"strength": 90}})
+        rels.append({"source": "n2", "type": "RELATED_TO", "target": "n3", "props": {"strength": 77}})
+        proposal, _ = self.propose(nodes, rels, today=date(2026, 12, 31))
+        self.assertFalse(any(rel["type"] == "RELATED_TO" for rel in proposal.relationships))
+        user_edge = next(rel for rel in rels if rel["type"] == "RELATED_TO")
+        self.assertEqual(user_edge["props"], {"strength": 77})
 
     def test_feedback_multiplier_and_recency_floor(self):
         from datetime import date
