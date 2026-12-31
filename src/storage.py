@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import struct
 from pathlib import Path
 
 SCHEMA = """
@@ -42,6 +43,16 @@ CREATE INDEX IF NOT EXISTS node_label_label ON node_label (label);
 CREATE INDEX IF NOT EXISTS node_property_name ON node_property (name, value);
 CREATE INDEX IF NOT EXISTS relationship_source ON relationship (source_id, type);
 CREATE INDEX IF NOT EXISTS relationship_target ON relationship (target_id, type);
+
+-- Sidecar cache for local topic/genre generation. Not part of the graph data and
+-- deliberately left out of TABLES so save_graph never clears it. Keyed by a hash of
+-- the normalised text so node renumbering on save does not invalidate it.
+CREATE TABLE IF NOT EXISTS embedding_cache (
+    text_hash TEXT NOT NULL,
+    model TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (text_hash, model)
+);
 """
 
 SEARCH_INDEX = "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(node_id UNINDEXED, title, text)"
@@ -205,6 +216,47 @@ def save_graph(path, nodes, relationships, ontology):
                 rel_prop_rows,
             )
             update_search_index(connection, nodes, ontology, row_ids)
+    finally:
+        connection.close()
+
+
+def _pack_vector(vector):
+    return struct.pack(f"<{len(vector)}f", *(float(value) for value in vector))
+
+
+def _unpack_vector(blob):
+    return list(struct.unpack(f"<{len(blob) // 4}f", blob))
+
+
+def load_embedding_cache(path, model):
+    """Return {text_hash: vector} cached for the model, or {} when unavailable."""
+    connection = connect(path)
+    try:
+        rows = connection.execute(
+            "SELECT text_hash, vector FROM embedding_cache WHERE model = ?", (model,)
+        ).fetchall()
+    finally:
+        connection.close()
+    vectors = {}
+    for text_hash, blob in rows:
+        try:
+            vectors[text_hash] = _unpack_vector(blob)
+        except (struct.error, TypeError):
+            continue
+    return vectors
+
+
+def save_embedding_cache(path, model, entries):
+    """Store {text_hash: vector} for the model, replacing existing rows."""
+    if not entries:
+        return
+    connection = connect(path)
+    try:
+        with connection:
+            connection.executemany(
+                "INSERT OR REPLACE INTO embedding_cache (text_hash, model, vector) VALUES (?, ?, ?)",
+                [(text_hash, model, _pack_vector(vector)) for text_hash, vector in entries.items()],
+            )
     finally:
         connection.close()
 

@@ -14,6 +14,7 @@ The schema is a generic property-graph layout, so the ontology can change withou
 | `relationship` | One row per relationship, from a source node to a target node. | `id`, `source_id`, `type`, `target_id` |
 | `relationship_property` | One row per property of a relationship. | `relationship_id`, `name`, `value`, `value_num`, `value_date` |
 | `search_index` | An SQLite FTS5 full-text index over node properties, rebuilt every time the data is saved. | `node_id`, `title`, `text` |
+| `embedding_cache` | Sidecar cache for **Generate topics and genres**: one row per embedded text (keyed by a hash of the normalised text) and embedding model. It is not graph data, is never cleared by *Save changes to database* and can be deleted safely at any time. | `text_hash`, `model`, `vector` (little-endian float32 blob) |
 
 Rules that hold in every table:
 
@@ -59,7 +60,7 @@ Because the type lives in the ontology and not in the database, the two can disa
 
 ## Saving and loading
 
-- **Save to database** replaces the whole content of `graph.db` with the data currently listed in the Data tab. Anything in the file from an earlier save is overwritten. If the save fails with an error part way through, the file keeps its previous content.
+- **Save changes to database** replaces the whole content of `graph.db` with the data currently listed in the Data tab. Anything in the file from an earlier save is overwritten. If the save fails with an error part way through, the file keeps its previous content.
 - **Load from database** replaces the data in the Data tab with the content of `graph.db`.
 - Saving is refused if the data does not fit the current ontology: a node has a label the ontology does not define, a required property is empty, a required-property identity conflicts with another node of the same label, a value does not fit its type, or a relationship joins two labels the ontology does not allow.
 - After loading, the node numbers in the tab (`n1`, `n2`) are the `node.id` values in the database.

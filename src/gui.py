@@ -1,11 +1,14 @@
+import calendar
 import copy
 import csv
 import json
+import queue
 import re
 import sqlite3
+import threading
 import unicodedata
 import tkinter as tk
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -25,6 +28,7 @@ from ontology import (
 )
 from storage import load_graph, load_persons, save_graph
 from notes_import import collect_note_files, merge_note_files
+import generate_topics
 import takeout_import
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -49,6 +53,60 @@ def save_settings(path, updates):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+GENERATION_SCHEDULES = ("daily", "weekly", "monthly")
+DEFAULT_GENERATION_SCHEDULE = "monthly"
+GENERATION_SCHEDULE_DAYS = {"daily": 1, "weekly": 7}
+
+
+def normalize_generation_schedule(value):
+    text = str(value or "").strip().lower()
+    return text if text in GENERATION_SCHEDULES else DEFAULT_GENERATION_SCHEDULE
+
+
+def add_months(moment, months):
+    month_index = moment.month - 1 + months
+    year = moment.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(moment.day, calendar.monthrange(year, month)[1])
+    return moment.replace(year=year, month=month, day=day)
+
+
+def generation_due_at(schedule, last_run_text):
+    """Return when the next scheduled generation is due, or None if no baseline exists."""
+    schedule = normalize_generation_schedule(schedule)
+    if not last_run_text:
+        return None
+    try:
+        last = datetime.fromisoformat(str(last_run_text))
+    except (TypeError, ValueError):
+        return None
+    if schedule in GENERATION_SCHEDULE_DAYS:
+        return last + timedelta(days=GENERATION_SCHEDULE_DAYS[schedule])
+    return add_months(last, 1)
+
+
+def record_generation_feedback(proposal, keys, outcome):
+    """Persist generation preview outcomes by evidence profile in settings.json."""
+    profile_keys = [key for key in keys if proposal.feedback_profiles.get(key)]
+    if not profile_keys:
+        return
+    settings = load_settings(SETTINGS_FILE)
+    feedback = settings.get("generation_feedback")
+    if not isinstance(feedback, dict):
+        feedback = {}
+    for key in profile_keys:
+        profile = proposal.feedback_profiles[key]
+        entry = feedback.get(profile)
+        if not isinstance(entry, dict):
+            entry = {"shown": 0, "applied": 0, "removed": 0}
+        entry[outcome] = int(entry.get(outcome, 0) or 0) + 1
+        feedback[profile] = entry
+    try:
+        save_settings(SETTINGS_FILE, {"generation_feedback": feedback})
+    except OSError:
+        pass
 
 
 def owner_key(owner):
@@ -530,9 +588,10 @@ def parse_firefox_bookmarks(path):
     (text/x-moz-place) with a non-empty uri. Timestamps come from dateAdded (falling back to
     lastModified), stored in microseconds.
 
-    bookmarks_by_url: {url: (date, date_time, title)} — one entry per unique URL, keeping the
-    most recent bookmark's title. Name defaults to title, or URL when title is blank.
-    occurrences: [(dateTime, date, url, title)] for every bookmark entry, newest first.
+    bookmarks_by_url: {url: (date, date_time, title, folder)} — one entry per unique URL,
+    keeping the most recent bookmark's title and folder path. Name defaults to title, or URL
+    when title is blank.
+    occurrences: [(dateTime, date, url, title, folder)] for every bookmark entry, newest first.
     """
     with open(path, encoding="utf-8-sig") as file:
         try:
@@ -545,7 +604,7 @@ def parse_firefox_bookmarks(path):
     occurrences = []
     skipped_timestamps = 0
 
-    def walk(node):
+    def walk(node, folder_parts):
         nonlocal skipped_timestamps
         if not isinstance(node, dict):
             return
@@ -561,21 +620,28 @@ def parse_firefox_bookmarks(path):
             except (TypeError, ValueError, OverflowError, OSError):
                 skipped_timestamps += 1
                 return
-            occurrences.append((date_time, date_str, uri, title))
+            folder = takeout_import.clean_bookmark_folder("/".join(folder_parts))
+            occurrences.append((date_time, date_str, uri, title, folder))
             return
+        next_parts = folder_parts
+        if node_type == "text/x-moz-place-container":
+            folder_title = str(node.get("title") or "").strip()
+            folder_part = takeout_import.clean_bookmark_folder(folder_title)
+            if folder_part:
+                next_parts = folder_parts + [folder_part]
         for child in node.get("children") or []:
-            walk(child)
+            walk(child, next_parts)
 
-    walk(data)
+    walk(data, [])
     if not occurrences:
         detail = " (all bookmark entries had invalid timestamps)" if skipped_timestamps else ""
         raise ValueError(f"no bookmark entries with a URL and valid dateAdded timestamp were found{detail}")
 
     occurrences.sort(key=lambda item: item[0], reverse=True)
     bookmarks_by_url = {}
-    for date_time, date_str, url, title in occurrences:
+    for date_time, date_str, url, title, folder in occurrences:
         if url not in bookmarks_by_url:
-            bookmarks_by_url[url] = (date_str, date_time, title)
+            bookmarks_by_url[url] = (date_str, date_time, title, folder)
     return bookmarks_by_url, occurrences
 
 
@@ -592,7 +658,8 @@ def merge_firefox_bookmarks(
 
     One Resource per unique bookmarked URL (matched by url among type='bookmark' Resources),
     with name = bookmark title (or URL when blank, disambiguated if another URL uses that name),
-    url, and savedDate = upload date (existing non-empty savedDate is kept on re-import).
+    url, savedDate = upload date (existing non-empty savedDate is kept on re-import), and the
+    optional folder = meaningful bookmark folder path.
 
     When person_id is given, replaces existing INTERACTION edges with kind='bookmarked' with one
     edge per bookmark entry (kind='bookmarked', date, dateTime from dateAdded, newest first).
@@ -617,9 +684,9 @@ def merge_firefox_bookmarks(
 
     matched = []
     for url in ordered_urls:
-        _date_str, _dt_str, title = bookmarks_by_url[url]
+        _date_str, _dt_str, title, folder = bookmarks_by_url[url]
         node = by_url.get(url)
-        matched.append((url, title, node))
+        matched.append((url, title, node, folder))
         if node is not None:
             matched_nodes.add(node["id"])
 
@@ -636,7 +703,7 @@ def merge_firefox_bookmarks(
     new = updated = unchanged = 0
     url_to_node = {}
     assigned_names = set()
-    for url, title, node in matched:
+    for url, title, node, folder in matched:
         base_name = title or url
         name = base_name
         suffix = 2
@@ -646,15 +713,18 @@ def merge_firefox_bookmarks(
         assigned_names.add(name)
 
         if node is None:
+            new_props = {
+                "name": name,
+                "type": "bookmark",
+                "url": url,
+                "savedDate": upload_date,
+            }
+            if folder:
+                new_props["folder"] = folder
             node = {
                 "id": f"n{next_id}",
                 "labels": ("Resource",),
-                "props": {
-                    "name": name,
-                    "type": "bookmark",
-                    "url": url,
-                    "savedDate": upload_date,
-                },
+                "props": new_props,
             }
             next_id += 1
             nodes.append(node)
@@ -668,6 +738,8 @@ def merge_firefox_bookmarks(
                 "url": url,
                 "savedDate": str(existing_saved) if existing_saved else upload_date,
             }
+            if folder:
+                desired["folder"] = folder
             changed = False
             for key, value in desired.items():
                 if props.get(key) != value:
@@ -682,7 +754,7 @@ def merge_firefox_bookmarks(
     added_interactions = 0
     if person_id is not None:
         new_rels = []
-        for date_time, date_str, url, _title in occurrences:
+        for date_time, date_str, url, _title, _folder in occurrences:
             node = url_to_node.get(url)
             if node is None:
                 continue
@@ -1164,7 +1236,7 @@ class TakeoutPreviewDialog(tk.Toplevel):
         for warning in result.get("warnings", []):
             lines.append(f"Warning: {warning}")
         lines.append("")
-        lines.append("The imported items are in the Data tab (not saved to the database yet). Use Save to database to keep them.")
+        lines.append("The imported items are in the Data tab (not saved to the database yet). Use Save changes to database to keep them.")
         return "\n".join(lines)
 
     def import_selected(self):
@@ -1232,7 +1304,7 @@ class TakeoutPreviewDialog(tk.Toplevel):
                 "Later-phase categories are preview-only for now and will be skipped: "
                 + ", ".join(takeout_import.CATEGORY_LABELS[key] for key in skipped)
             )
-        lines.append("Data is added to the Data tab; click Save to database to keep it.")
+        lines.append("Data is added to the Data tab; click Save changes to database to keep it.")
         if not messagebox.askyesno("Import Google Takeout", "\n".join(lines), parent=self):
             self.data_tab.status.set("Takeout import cancelled.")
             return
@@ -1255,6 +1327,160 @@ class TakeoutPreviewDialog(tk.Toplevel):
     def close(self):
         if getattr(self.data_tab, "takeout_dialog", None) is self:
             self.data_tab.takeout_dialog = None
+        self.destroy()
+
+
+class GenerationPreviewDialog(tk.Toplevel):
+    """Preview of generated topics, genres, links and keyword updates; Apply edits the Data tab only."""
+
+    def __init__(self, data_tab, proposal):
+        super().__init__(data_tab)
+        self.data_tab = data_tab
+        self.proposal = proposal
+        self.title("Generate topics and genres (preview)")
+        self.geometry("900x640")
+        self.minsize(760, 520)
+        try:
+            self.transient(data_tab.winfo_toplevel())
+        except tk.TclError:
+            pass
+
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(
+            outer,
+            text=(
+                "Preview only. Remove any topic or genre suggestion you do not want, then Apply adds the rest "
+                "to the Data tab. Nothing is saved to the database until you click Save changes to database."
+            ),
+            wraplength=860,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 6))
+
+        suggestions_box = ttk.LabelFrame(outer, text="Topic / genre suggestions", padding=6)
+        suggestions_box.pack(fill="x", pady=(0, 6))
+        list_row = ttk.Frame(suggestions_box)
+        list_row.pack(fill="x")
+        self.suggestion_list = tk.Listbox(list_row, height=6, exportselection=False, activestyle="dotbox")
+        list_scroll = ttk.Scrollbar(list_row, orient="vertical", command=self.suggestion_list.yview)
+        self.suggestion_list.configure(yscrollcommand=list_scroll.set)
+        self.suggestion_list.pack(side="left", fill="x", expand=True)
+        list_scroll.pack(side="right", fill="y")
+        self.suggestion_list.bind("<Delete>", lambda event: self.remove_selected())
+        self.suggestion_list.bind("<BackSpace>", lambda event: self.remove_selected())
+        suggestion_actions = ttk.Frame(suggestions_box)
+        suggestion_actions.pack(fill="x", pady=(4, 0))
+        self.remove_button = ttk.Button(
+            suggestion_actions, text="Remove selected suggestion", command=self.remove_selected
+        )
+        self.remove_button.pack(side="left")
+        self.suggestion_count = tk.StringVar(value="")
+        ttk.Label(
+            suggestion_actions, textvariable=self.suggestion_count, foreground="#555555"
+        ).pack(side="left", padx=(8, 0))
+
+        action_row = ttk.Frame(outer)
+        action_row.pack(fill="x", pady=(0, 6))
+        self.apply_button = ttk.Button(action_row, text="Apply to Data tab", command=self.apply)
+        self.apply_button.pack(side="left")
+        ttk.Button(action_row, text="Close", command=self.close).pack(side="right")
+
+        report_frame = ttk.Frame(outer)
+        report_frame.pack(fill="both", expand=True)
+        self.report_text = tk.Text(report_frame, wrap="word", height=14, state="disabled")
+        scrollbar = ttk.Scrollbar(report_frame, orient="vertical", command=self.report_text.yview)
+        self.report_text.configure(yscrollcommand=scrollbar.set)
+        self.report_text.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh_view()
+        self._record_feedback(
+            [entry["key"] for entry in proposal.suggestions
+             if entry["key"] != generate_topics.CLEANUP_KEY],
+            "shown",
+        )
+
+    def _record_feedback(self, keys, outcome):
+        """Persist preview shown/applied/removed counts by evidence profile."""
+        record_generation_feedback(self.proposal, keys, outcome)
+
+    def set_report(self, text):
+        self.report_text.configure(state="normal")
+        self.report_text.delete("1.0", "end")
+        self.report_text.insert("1.0", text)
+        self.report_text.configure(state="disabled")
+
+    def refresh_view(self):
+        """Redraw the suggestion list, report and button states from self.proposal."""
+        self.suggestion_list.configure(state="normal")
+        self.suggestion_list.delete(0, "end")
+        for entry in self.proposal.suggestions:
+            label = entry.get("label")
+            if not label:
+                prefix = "New" if entry.get("new") else "Existing"
+                label = f"{prefix} {entry['kind']}: {entry['name']}"
+                links = entry.get("links", 0)
+                if links:
+                    label += f"  ({links} link{'s' if links != 1 else ''})"
+            self.suggestion_list.insert("end", label)
+        if self.proposal.suggestions:
+            self.suggestion_count.set(
+                f"{len(self.proposal.suggestions)} suggestion(s). Removed suggestions are left out of Apply."
+            )
+            self.remove_button.configure(state="normal")
+        else:
+            self.suggestion_list.configure(state="disabled")
+            self.suggestion_count.set("No topic or genre suggestions left.")
+            self.remove_button.configure(state="disabled")
+        self.apply_button.configure(state="disabled" if self.proposal.is_empty() else "normal")
+        self.set_report(self.proposal.report)
+
+    def remove_selected(self):
+        selection = self.suggestion_list.curselection()
+        if not selection or selection[0] >= len(self.proposal.suggestions):
+            return
+        entry = self.proposal.suggestions[selection[0]]
+        if not generate_topics.remove_suggestion(self.proposal, entry["key"]):
+            return
+        self._record_feedback([entry["key"]], "removed")
+        self.refresh_view()
+        if self.proposal.suggestions:
+            index = min(selection[0], len(self.proposal.suggestions) - 1)
+            self.suggestion_list.selection_set(index)
+            self.suggestion_list.activate(index)
+            self.suggestion_list.see(index)
+
+    def close(self):
+        self.destroy()
+
+    def apply(self):
+        data_tab = self.data_tab
+        if self.proposal.is_empty():
+            return
+        new_nodes = len(self.proposal.new_nodes)
+        new_rels = sum(1 for rel in self.proposal.relationships if rel.get("status") != "update")
+        updated_rels = sum(1 for rel in self.proposal.relationships if rel.get("status") == "update")
+        updates = len(self.proposal.updates)
+        deleted_pages = len(self.proposal.deletions)
+        node_ids_before, rel_ids_before = data_tab.visible_snapshot()
+        data_tab.next_id = generate_topics.apply_proposal(
+            data_tab.nodes, data_tab.relationships, data_tab.next_id, self.proposal
+        )
+        self._record_feedback(
+            [entry["key"] for entry in self.proposal.suggestions
+             if entry["key"] != generate_topics.CLEANUP_KEY],
+            "applied",
+        )
+        data_tab.mark_new_items_visible(node_ids_before, rel_ids_before)
+        data_tab.refresh_tree()
+        data_tab.generation_status.set("")
+        data_tab.status.set(
+            f"Applied generation preview: {new_nodes} new node(s), {new_rels} new link(s), "
+            f"{updated_rels} updated generated link(s), {updates} keyword update(s), "
+            f"{deleted_pages} history page(s) deleted. "
+            "Use Save changes to database to keep them."
+        )
         self.destroy()
 
 
@@ -1287,6 +1513,9 @@ class DataTab(ttk.Frame):
         self.extra_shown_relationships = []
         self._extra_shown_rel_ids = set()
         self._suspend_tree_select = False
+        self._generation_queue = None
+        self.generation_running = False
+        self.generation_status = tk.StringVar(value="")
 
         self.canvas = tk.Canvas(self, highlightthickness=0)
         self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
@@ -1299,7 +1528,15 @@ class DataTab(ttk.Frame):
         self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(self.content_window, width=event.width))
         self.canvas.bind_all("<MouseWheel>", self.on_page_wheel)
 
-        self.import_frame = ttk.LabelFrame(self.content, text="Import")
+        self.recommended_heading = ttk.Label(
+            self.content, text="Recommended Actions", anchor="center", font=("Segoe UI", 12, "bold")
+        )
+        self.recommended_heading.pack(fill="x", padx=8, pady=(8, 2))
+        self.recommended_body = ttk.Frame(self.content)
+        self.recommended_body.pack(fill="x", padx=8, pady=(0, 2))
+        self.recommended_body.pack_propagate(False)
+        self.recommended_body.configure(height=140)
+        self.import_frame = ttk.LabelFrame(self.recommended_body, text="Import")
         import_rows = (
             ("download bookmarks from Firefox and select file", self.import_bookmarks),
             ("Download browsing history from Edge and select file", self.import_browsing_history),
@@ -1312,7 +1549,7 @@ class DataTab(ttk.Frame):
             ttk.Label(row, text=label_text).pack(side="left")
             ttk.Button(row, text="Import", command=command).pack(side="left", padx=(8, 0))
 
-        self.quick_frame = ttk.LabelFrame(self.content, text="Add about you (quick add)")
+        self.quick_frame = ttk.LabelFrame(self.recommended_body, text="Add about you (quick add)")
         self.quick_rows = []
         self.quick_active = None
         quick_specs = (
@@ -1321,6 +1558,8 @@ class DataTab(ttk.Frame):
             ("add a goal you have", "Goal", ("Goal",)),
             ("add a project you are working on", "Project", ("Project",)),
             ("add someone you know, follow or admire", "Person", ("Person",)),
+            ("add a question you'd like answered", "Question", ("Question",)),
+            ("add a random thought or idea", "Idea", ("Idea",)),
         )
         for index, (label_text, label, label_options) in enumerate(quick_specs):
             container = ttk.Frame(self.quick_frame)
@@ -1359,17 +1598,20 @@ class DataTab(ttk.Frame):
                 "panel": panel,
             })
 
-        # Import and quick-add are placed side by side above the Add: row. The Add: row's
-        # top padding reserves their height (see update_top_panels_height), so no packed
-        # widget overlaps the placed panels and hides them.
+        # Import and quick-add are placed side by side inside recommended_body; its
+        # height follows the taller panel (see update_top_panels_height).
         self._top_panels_geom = None
-        self._top_panels_height = 130
-        self.content.bind("<Configure>", self.layout_top_panels, add="+")
+        self._top_panels_height = 140
+        self.recommended_body.bind("<Configure>", self.layout_top_panels, add="+")
         self.quick_frame.bind("<Configure>", lambda event: self.update_top_panels_height(), add="+")
         self.import_frame.bind("<Configure>", lambda event: self.update_top_panels_height(), add="+")
 
+        self.manual_heading = ttk.Label(
+            self.content, text="Manual Data Input & Edit", anchor="center", font=("Segoe UI", 12, "bold")
+        )
+        self.manual_heading.pack(fill="x", padx=8, pady=(8, 2))
         self.top_row = ttk.Frame(self.content)
-        self.top_row.pack(fill="x", padx=8, pady=(self._top_panels_height, 4))
+        self.top_row.pack(fill="x", padx=8, pady=(4, 4))
         ttk.Label(self.top_row, text="Add:").pack(side="left")
         for text, value in (("Node", "node"), ("Relationship", "relationship")):
             ttk.Radiobutton(self.top_row, text=text, value=value, variable=self.kind, command=self.on_kind_change).pack(side="left", padx=8)
@@ -1387,6 +1629,10 @@ class DataTab(ttk.Frame):
         )
         self.suggestions_frame = self.suggestion_panel.frame
         self.suggestion_rows = self.suggestion_panel.rows
+        self.viewer_heading = ttk.Label(
+            self.content, text="Data Viewer", anchor="center", font=("Segoe UI", 12, "bold")
+        )
+        self.viewer_heading.pack(fill="x", padx=8, pady=(10, 2))
         self.filter_label = None
         self.filter_labels = ["All"]
         self.filter_var = tk.StringVar(value="All")
@@ -1419,24 +1665,37 @@ class DataTab(ttk.Frame):
         self.tree.bind("<<TreeviewSelect>>", self.on_item_select)
         self.tree.bind("<ButtonPress-1>", self.on_tree_press)
         self.tree.bind("<ButtonRelease-1>", self.on_tree_click)
+        generate_row = ttk.Frame(self.content)
+        generate_row.pack(fill="x", padx=8, pady=(4, 0))
+        self.generate_button = ttk.Button(
+            generate_row, text="Generate topics and genres", command=self.start_generation
+        )
+        self.generate_button.pack(side="left")
+        ttk.Label(
+            generate_row,
+            textvariable=self.generation_status,
+            foreground="#555555",
+        ).pack(side="left", padx=(8, 0))
         buttons = ttk.Frame(self.content)
         buttons.pack(fill="x", padx=8, pady=4)
         ttk.Button(buttons, text="Delete selected", command=self.delete_selected).pack(side="left")
         ttk.Button(buttons, text="Load full database", command=self.load_from_database).pack(side="left", padx=(8, 8))
-        ttk.Button(buttons, text="Save to database", command=self.save_to_database).pack(side="left")
+        ttk.Button(buttons, text="Save changes to database", command=self.save_to_database).pack(side="left")
         if hasattr(self.app, "active_db_var"):
             ttk.Label(buttons, textvariable=self.app.active_db_var, wraplength=520, justify="right").pack(side="right", padx=(12, 0))
         ttk.Label(self.content, textvariable=self.status, anchor="w").pack(fill="x", padx=8, pady=4)
         self.layout_top_panels()
 
     def layout_top_panels(self, event=None):
-        """Place Import and quick-add panels side by side above the Add form."""
+        """Place Import and quick-add panels side by side inside the Recommended Actions body."""
         if not hasattr(self, "quick_frame"):
             return
-        total = self.content.winfo_width()
+        total = self.recommended_body.winfo_width()
+        if total <= 1:
+            total = self.content.winfo_width()
         if total <= 1:
             total = 979
-        left_x, right_margin, gap, top_y = 8, 8, 8, 4
+        left_x, right_margin, gap, top_y = 0, 0, 8, 0
         import_req = self.import_frame.winfo_reqwidth() or 478
         avail = max(200, total - left_x - right_margin - gap)
         if avail < import_req + 240:
@@ -1453,16 +1712,17 @@ class DataTab(ttk.Frame):
         self.update_top_panels_height()
 
     def update_top_panels_height(self):
-        if not hasattr(self, "top_row"):
+        if not hasattr(self, "recommended_body"):
             return
         try:
+            self.import_frame.update_idletasks()
             self.quick_frame.update_idletasks()
-            height = max(self.import_frame.winfo_reqheight(), self.quick_frame.winfo_reqheight()) + 10
+            height = max(self.import_frame.winfo_reqheight(), self.quick_frame.winfo_reqheight()) + 4
         except tk.TclError:
             return
         if height > 20 and height != self._top_panels_height:
             self._top_panels_height = height
-            self.top_row.pack_configure(pady=(height, 4))
+            self.recommended_body.configure(height=height)
 
     def on_page_wheel(self, event):
         name = str(event.widget)
@@ -2580,8 +2840,9 @@ class DataTab(ttk.Frame):
             f"{prefix}Imported {len(occurrences)} bookmarks ({len(bookmarks_by_url)} unique bookmarked URLs): "
             f"{new} new resources, {updated} updated, {unchanged} unchanged (type='bookmark'), "
             f"{interactions} INTERACTION relationships (kind='bookmarked') created.{person_note} "
-            "Use Save to database to keep them."
+            "Use Save changes to database to keep them."
         )
+        self.mark_generation_data_changed()
 
     def open_notes_import(self):
         selection = self.ask_note_sources()
@@ -3151,6 +3412,7 @@ class DataTab(ttk.Frame):
         if "youtube" in selected_phase2:
             stats = {
                 "channels": 0, "videos": 0, "follows": 0, "interactions": 0,
+                "channel_links": 0,
                 "excluded_ads": int(phase2.get("youtube", {}).get("excluded_ads") or 0),
             }
             youtube = phase2.get("youtube", {})
@@ -3180,9 +3442,41 @@ class DataTab(ttk.Frame):
                         rel_props["lastWatched"] = channel["last_date"]
                     if add_rel_unique(person_id, "FOLLOWS", channel_node["id"], rel_props):
                         stats["follows"] += 1
+            def channel_node_for(channel_id, channel_name):
+                node = None
+                if channel_id:
+                    channel_url = (
+                        f"https://www.youtube.com/channel/{channel_id}"
+                        if not channel_id.startswith("@")
+                        else f"https://www.youtube.com/{channel_id}"
+                    )
+                    node = existing_channels_by_url.get(norm_url(channel_url))
+                if node is None and channel_name:
+                    node = existing_channels_by_name.get(channel_name.lower())
+                return node
+
             for video in youtube.get("videos", []):
                 url = video.get("url") or ""
-                if not url or existing_resource_by_url(url) is not None:
+                channel_id = str(video.get("channel_id") or "").strip()
+                channel_name = str(video.get("channel_name") or "").strip()
+                watches = int(video.get("watches") or 0)
+                watch_days = int(video.get("watch_days") or 0)
+                existing_video = existing_resource_by_url(url) if url else None
+                if not url or existing_video is not None:
+                    if existing_video is not None:
+                        # Re-import enriches an existing video with new metadata without duplicating it.
+                        props = existing_video["props"]
+                        if channel_name and not props.get("channel"):
+                            props["channel"] = channel_name
+                        if watches > 0 and not props.get("watchCount"):
+                            props["watchCount"] = watches
+                        if watch_days > 0 and not props.get("watchDays"):
+                            props["watchDays"] = watch_days
+                        channel_node = channel_node_for(channel_id, channel_name)
+                        if channel_node is not None and add_rel_unique(
+                            channel_node["id"], "PUBLISHED_BY", existing_video["id"], {}
+                        ):
+                            stats["channel_links"] += 1
                     duplicates_skipped += 1
                     continue
                 video_props = {
@@ -3190,18 +3484,29 @@ class DataTab(ttk.Frame):
                     "url": url,
                     "type": "youTubeVideo",
                     "description": (
-                        f"YouTube video by {video.get('channel_name') or 'unknown channel'} "
+                        f"YouTube video by {channel_name or 'unknown channel'} "
                         "imported from Google Takeout"
                     ),
                 }
+                if channel_name:
+                    video_props["channel"] = channel_name
+                if watches > 0:
+                    video_props["watchCount"] = watches
+                if watch_days > 0:
+                    video_props["watchDays"] = watch_days
                 if video.get("first_date"):
                     video_props["savedDate"] = video["first_date"]
                 if video.get("last_date"):
                     video_props["lastVisited"] = video["last_date"]
                 video_node = add_node(("Resource",), video_props)
                 stats["videos"] += 1
+                channel_node = channel_node_for(channel_id, channel_name)
+                if channel_node is not None and add_rel_unique(
+                    channel_node["id"], "PUBLISHED_BY", video_node["id"], {}
+                ):
+                    stats["channel_links"] += 1
                 if person_id is not None:
-                    if int(video.get("watches") or 0) > 0:
+                    if watches > 0:
                         interaction_props = {"kind": "watched"}
                         if video.get("last_watch_date"):
                             interaction_props["date"] = video["last_watch_date"]
@@ -3304,15 +3609,25 @@ class DataTab(ttk.Frame):
             for bookmark in phase3.get("chrome", {}).get("bookmarks", []):
                 url = str(bookmark.get("url") or "").strip()
                 key = norm_url(url)
-                if not url or not key or key in existing_bookmark_urls:
+                if not url or not key:
                     duplicates_skipped += 1
                     continue
-                bookmark_node = add_node(("Resource",), {
+                if key in existing_bookmark_urls:
+                    existing_bookmark = existing_resource_by_url(url)
+                    folder = str(bookmark.get("folder") or "").strip()
+                    if existing_bookmark is not None and folder and not existing_bookmark["props"].get("folder"):
+                        existing_bookmark["props"]["folder"] = folder
+                    duplicates_skipped += 1
+                    continue
+                bookmark_props = {
                     "name": bookmark.get("title") or url,
                     "url": url,
                     "type": "bookmark",
                     "savedDate": today,
-                })
+                }
+                if bookmark.get("folder"):
+                    bookmark_props["folder"] = bookmark["folder"]
+                bookmark_node = add_node(("Resource",), bookmark_props)
                 stats["bookmarks"] += 1
                 if person_id is not None:
                     rel_props = {"kind": "bookmarked"}
@@ -3325,7 +3640,14 @@ class DataTab(ttk.Frame):
             for record in phase3.get("chrome", {}).get("history", []):
                 url = str(record.get("url") or "").strip()
                 key = norm_url(url)
-                if not url or not key or key in existing_history_urls:
+                if not url or not key:
+                    duplicates_skipped += 1
+                    continue
+                if key in existing_history_urls:
+                    existing_history = existing_resource_by_url(url)
+                    context = str(record.get("search_context") or "").strip()
+                    if existing_history is not None and context and not existing_history["props"].get("searchContext"):
+                        existing_history["props"]["searchContext"] = context
                     duplicates_skipped += 1
                     continue
                 props = {
@@ -3335,6 +3657,8 @@ class DataTab(ttk.Frame):
                 }
                 if record.get("last_date"):
                     props["lastVisited"] = record["last_date"]
+                if record.get("search_context"):
+                    props["searchContext"] = record["search_context"]
                 history_node = add_node(("Resource",), props)
                 stats["history_urls"] += 1
                 occurrences = record.get("occurrences") or []
@@ -3415,6 +3739,7 @@ class DataTab(ttk.Frame):
             detail_parts.append(
                 f"YouTube: {st.get('channels', 0)} channels, {st.get('videos', 0)} videos, "
                 f"{st.get('follows', 0)} follows, {st.get('interactions', 0)} video interactions, "
+                f"{st.get('channel_links', 0)} channel links, "
                 f"{st.get('excluded_ads', 0)} ads excluded"
             )
         if "news" in selected_phase2:
@@ -3465,8 +3790,10 @@ class DataTab(ttk.Frame):
             status += "; no Person node found, so Person relationships were skipped"
         if warnings:
             status += "; warnings: " + "; ".join(warnings)
-        status += ". Use Save to database to keep them."
+        status += ". Use Save changes to database to keep them."
         self.status.set(status)
+        if any(key in selected for key in ("youtube", "chrome")):
+            self.mark_generation_data_changed()
         return {
             "nodes_created": new_nodes,
             "relationships_created": new_relationships,
@@ -3665,7 +3992,7 @@ class DataTab(ttk.Frame):
         self.status.set(
             f"{prefix}Imported {len(files)} note {file_word}: {new} new resources, {updated} updated, "
             f"{unchanged} unchanged (type='notes').{self.note_relationship_status(info, person_id)}"
-            f"{has_note}{error_note} Use Save to database to keep them."
+            f"{has_note}{error_note} Use Save changes to database to keep them."
         )
         if errors:
             shown = "\n".join(f"- {name}: {reason}" for name, reason in errors[:15])
@@ -3728,7 +4055,7 @@ class DataTab(ttk.Frame):
         )
         if errors:
             summary += f" {len(errors)} had no readable text."
-        summary += " Use Save to database to keep them."
+        summary += " Use Save changes to database to keep them."
         self.status.set(summary)
         if errors:
             shown = "\n".join(f"- {name}: {reason}" for name, reason in errors[:15])
@@ -3765,8 +4092,9 @@ class DataTab(ttk.Frame):
         self.status.set(
             f"{prefix}Imported {len(occurrences)} visits ({len(visits_by_name)} unique resource names): "
             f"{new} new resources, {updated} updated, {interactions} INTERACTION relationships created.{person_note} "
-            "Use Save to database to keep them."
+            "Use Save changes to database to keep them."
         )
+        self.mark_generation_data_changed()
 
     def save_to_database(self):
         db_file = self.database_file()
@@ -3824,6 +4152,164 @@ class DataTab(ttk.Frame):
             f"Loaded full database: {len(self.nodes)} nodes and {len(self.relationships)} relationships from {db_file.name}"
         )
 
+    def start_generation(self, scheduled=False):
+        """Run topic/genre generation off the Tk thread.
+
+        Manual runs open the preview. A scheduled run auto-applies high-confidence
+        suggestions and opens a preview for whatever remains borderline.
+        """
+        if self.generation_running:
+            return
+        self.generation_running = True
+        self._generation_scheduled = bool(scheduled)
+        self.generate_button.configure(state="disabled")
+        self.generation_status.set("Scheduled generation starting..." if scheduled else "Starting generation...")
+        self.status.set("Scheduled generation running..." if scheduled else "Generating topics and genres...")
+        nodes_snapshot = copy.deepcopy(self.nodes)
+        relationships_snapshot = copy.deepcopy(self.relationships)
+        ontology = self.ontology()
+        settings = load_settings(SETTINGS_FILE)
+        cache_path = self.database_file()
+        messages = queue.Queue()
+        self._generation_queue = messages
+
+        def worker():
+            try:
+                messages.put(("progress", "Loading local embedding model (the first run downloads it)..."))
+                embedder = generate_topics.LocalEmbedder()
+                cache = generate_topics.EmbeddingCache(cache_path, embedder.name)
+                proposal = generate_topics.propose(
+                    nodes_snapshot,
+                    relationships_snapshot,
+                    ontology,
+                    settings,
+                    embedder,
+                    cache,
+                    progress=lambda text: messages.put(("progress", text)),
+                )
+                cache.flush()
+                messages.put(("done", proposal))
+            except generate_topics.GenerationError as error:
+                messages.put(("error", str(error)))
+            except Exception as error:  # keep the UI usable even on an unexpected failure
+                messages.put(("error", f"Generation failed: {error}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self._poll_generation)
+
+    def _poll_generation(self):
+        messages = self._generation_queue
+        if messages is None:
+            return
+        try:
+            while True:
+                kind, payload = messages.get_nowait()
+                if kind == "progress":
+                    self.generation_status.set(payload)
+                    self.status.set(payload)
+                elif kind == "done":
+                    self._generation_queue = None
+                    self.generation_running = False
+                    self.generate_button.configure(state="normal")
+                    scheduled = getattr(self, "_generation_scheduled", False)
+                    self._generation_scheduled = False
+                    if scheduled:
+                        self._finish_scheduled_generation(payload)
+                    else:
+                        self.generation_status.set("Preview opened")
+                        self.status.set("Generation preview opened; nothing has been added to the Data tab yet.")
+                        self.generation_dialog = GenerationPreviewDialog(self, payload)
+                    return
+                elif kind == "error":
+                    self._generation_queue = None
+                    self.generation_running = False
+                    self.generate_button.configure(state="normal")
+                    scheduled = getattr(self, "_generation_scheduled", False)
+                    self._generation_scheduled = False
+                    if scheduled:
+                        self.generation_status.set("Scheduled generation skipped")
+                        self.status.set(f"Scheduled generation skipped: {payload}")
+                        self._record_schedule_result(False, payload)
+                    else:
+                        self.generation_status.set("Not generated")
+                        self.status.set(f"Not generated: {payload}")
+                        messagebox.showerror("Generate topics and genres", payload, parent=self)
+                    return
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_generation)
+
+    def _record_schedule_result(self, ok, error=""):
+        now = datetime.now().isoformat(timespec="seconds")
+        updates = {"generation_last_attempt": now}
+        if ok:
+            updates["generation_last_run"] = now
+            updates["generation_pending_data"] = False
+            updates["generation_last_error"] = ""
+        else:
+            updates["generation_last_error"] = str(error or "")[:300]
+        try:
+            save_settings(SETTINGS_FILE, updates)
+        except OSError:
+            pass
+        if hasattr(self.app, "generation_state_changed"):
+            self.app.generation_state_changed()
+
+    def _finish_scheduled_generation(self, proposal):
+        """Auto-apply high-confidence suggestions; leave the rest in a preview."""
+        settings = load_settings(SETTINGS_FILE)
+        auto_keys = generate_topics.auto_apply_keys(proposal, settings.get("generation_feedback"))
+        pending = proposal
+        auto_applied = 0
+        auto_saved = False
+        if auto_keys:
+            auto_proposal = copy.deepcopy(proposal)
+            pending = copy.deepcopy(proposal)
+            for entry in list(proposal.suggestions):
+                if entry["key"] in auto_keys:
+                    generate_topics.remove_suggestion(pending, entry["key"])
+                else:
+                    generate_topics.remove_suggestion(auto_proposal, entry["key"])
+            if not auto_proposal.is_empty():
+                was_clean = not self.has_unsaved_changes()
+                node_ids_before, rel_ids_before = self.visible_snapshot()
+                self.next_id = generate_topics.apply_proposal(
+                    self.nodes, self.relationships, self.next_id, auto_proposal
+                )
+                self.mark_new_items_visible(node_ids_before, rel_ids_before)
+                self.refresh_tree()
+                auto_applied = len(auto_keys)
+                auto_keys_list = list(auto_keys)
+                record_generation_feedback(proposal, auto_keys_list, "shown")
+                record_generation_feedback(proposal, auto_keys_list, "applied")
+                if was_clean:
+                    self.save_to_database()
+                    auto_saved = not self.has_unsaved_changes()
+        self._record_schedule_result(True)
+        saved_note = " and saved to database" if auto_saved else ""
+        if not pending.is_empty():
+            self.generation_status.set("Scheduled preview opened")
+            self.status.set(
+                f"Scheduled generation: auto-applied {auto_applied} high-confidence suggestion(s)"
+                f"{saved_note}; remaining suggestions need review."
+            )
+            self.generation_dialog = GenerationPreviewDialog(self, pending)
+        else:
+            self.generation_status.set("Scheduled generation complete")
+            self.status.set(
+                f"Scheduled generation: auto-applied {auto_applied} high-confidence suggestion(s)"
+                f"{saved_note}; nothing pending."
+            )
+
+    def mark_generation_data_changed(self):
+        """Flag new imported data so a scheduled generation re-evaluates soon."""
+        try:
+            save_settings(SETTINGS_FILE, {"generation_pending_data": True})
+        except OSError:
+            pass
+        if hasattr(self.app, "generation_state_changed"):
+            self.app.generation_state_changed()
+
 
 class SettingsTab(ttk.Frame):
     """Choose the owner (Person or App) and optionally assign/load databases per owner."""
@@ -3840,6 +4326,8 @@ class SettingsTab(ttk.Frame):
         self.existing_map = {}
         self.existing_by_name = {}
         self.new_person_entries = {}
+        self.schedule_var = tk.StringVar(value=getattr(app, "generation_schedule", DEFAULT_GENERATION_SCHEDULE))
+        self.schedule_info = tk.StringVar(value="")
 
         header = ttk.Frame(self)
         header.pack(fill="x", padx=12, pady=(8, 2))
@@ -3857,6 +4345,18 @@ class SettingsTab(ttk.Frame):
         self.set_app_button = ttk.Button(owner_row, text="Set owner to App (default)", command=self.set_app_owner)
         self.set_app_button.pack(side="left", padx=(8, 0))
         ttk.Label(header, textvariable=self.active_db_text, wraplength=930, justify="left").pack(anchor="w", pady=(2, 2))
+
+        schedule_box = ttk.LabelFrame(self, text="Topic generation schedule", padding=6)
+        schedule_box.pack(fill="x", padx=12, pady=4)
+        ttk.Label(schedule_box, text="Run topic generation automatically:").pack(side="left")
+        for value, label in (("daily", "Daily"), ("weekly", "Weekly"), ("monthly", "Monthly")):
+            ttk.Radiobutton(
+                schedule_box, text=label, value=value, variable=self.schedule_var,
+                command=self.change_schedule,
+            ).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            schedule_box, textvariable=self.schedule_info, foreground="#555555"
+        ).pack(side="left", padx=(12, 0))
 
         existing_box = ttk.LabelFrame(self, text="Set an existing Person as owner (primary user)", padding=6)
         existing_box.pack(fill="x", padx=12, pady=4)
@@ -4003,7 +4503,7 @@ class SettingsTab(ttk.Frame):
             return False, ""
         if assigned.exists():
             return True, f" Switched database to {assigned.name}."
-        return True, f" Set active database to {assigned.name} (not created yet — use Save to database to create it)."
+        return True, f" Set active database to {assigned.name} (not created yet — use Save changes to database to create it)."
 
     def set_existing_owner(self):
         chosen = self.existing_map.get(self.existing_var.get())
@@ -4182,16 +4682,41 @@ class SettingsTab(ttk.Frame):
         db_file = dt.database_file()
         msg = (
             f"Created Person '{props['name']}' ({identifier}) and set as owner. "
-            f"Use Save to database in the Data tab to keep this new Person in {db_file.name}. "
+            f"Use Save changes to database in the Data tab to keep this new Person in {db_file.name}. "
             "You can also assign a database to them above." + warn
         )
         self.status.set(msg)
         dt.status.set(msg)
 
+    def change_schedule(self):
+        value = normalize_generation_schedule(self.schedule_var.get())
+        if hasattr(self.app, "set_generation_schedule"):
+            self.app.set_generation_schedule(value)
+        self.status.set(f"Topic generation schedule set to {value}.")
+        self.refresh_schedule_info()
+
+    def refresh_schedule_info(self):
+        settings = load_settings(SETTINGS_FILE)
+        schedule = normalize_generation_schedule(
+            settings.get("generation_schedule", getattr(self.app, "generation_schedule", DEFAULT_GENERATION_SCHEDULE))
+        )
+        self.schedule_var.set(schedule)
+        due = generation_due_at(schedule, settings.get("generation_last_run"))
+        if due is None:
+            self.schedule_info.set("")
+            return
+        text = f"Next run: {due.strftime('%Y-%m-%d %H:%M')}"
+        if settings.get("generation_pending_data"):
+            text += " (new imported data waiting)"
+        if settings.get("generation_last_error"):
+            text += " (last attempt failed)"
+        self.schedule_info.set(text)
+
     def refresh_active_database_label(self):
         self.active_db_text.set(f"Active database: {getattr(self.app, 'database_path', gui_default_db())}")
 
     def refresh(self):
+        self.refresh_schedule_info()
         try:
             current_props = self.app.ontology.node_type("Person").properties
         except KeyError:
@@ -4244,6 +4769,21 @@ class App(tk.Tk):
         self.ontology = Ontology(NODE_TYPES, RELATIONSHIP_TYPES)
         self.owner = load_owner(SETTINGS_FILE)
         self.owner_databases = load_owner_databases(SETTINGS_FILE)
+        startup_settings = load_settings(SETTINGS_FILE)
+        self.generation_schedule = normalize_generation_schedule(
+            startup_settings.get("generation_schedule")
+        )
+        if not startup_settings.get("generation_last_run"):
+            baseline = datetime.now().isoformat(timespec="seconds")
+            try:
+                save_settings(SETTINGS_FILE, {
+                    "generation_schedule": self.generation_schedule,
+                    "generation_last_run": baseline,
+                    "generation_last_attempt": baseline,
+                })
+            except OSError:
+                pass
+        self.generation_schedule_timer = None
         self.database_path = self.resolve_initial_database()
         self.active_db_var = tk.StringVar(value=f"Active database: {self.database_path}")
         self.notebook = ttk.Notebook(self)
@@ -4257,6 +4797,7 @@ class App(tk.Tk):
         self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_change)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.load_startup_database()
+        self.after(3000, self._generation_schedule_tick)
 
     def owner_database(self, owner=None):
         """Return the assigned database Path for an owner (default: current owner), or None."""
@@ -4308,7 +4849,7 @@ class App(tk.Tk):
 
         Returns True on success, False if cancelled or the file could not be read.
         When allow_create is True and path does not exist yet, switches to an empty Data tab
-        and a new database will be written on Save to database.
+        and a new database will be written on Save changes to database.
         """
         dt = self.data_tab
         path = Path(path)
@@ -4370,9 +4911,75 @@ class App(tk.Tk):
             )
         else:
             dt.status.set(
-                f"Database {db_file} does not exist yet. Save to database will create it, or load another in Settings."
+                f"Database {db_file} does not exist yet. Save changes to database will create it, or load another in Settings."
             )
         return True
+
+    def set_generation_schedule(self, value):
+        value = normalize_generation_schedule(value)
+        self.generation_schedule = value
+        updates = {"generation_schedule": value}
+        settings = load_settings(SETTINGS_FILE)
+        if not settings.get("generation_last_run"):
+            baseline = datetime.now().isoformat(timespec="seconds")
+            updates["generation_last_run"] = baseline
+            updates["generation_last_attempt"] = baseline
+        try:
+            save_settings(SETTINGS_FILE, updates)
+        except OSError:
+            pass
+        self.generation_state_changed()
+
+    def generation_state_changed(self):
+        """Re-arm the scheduler soon after a setting or data change."""
+        try:
+            if self.generation_schedule_timer:
+                self.after_cancel(self.generation_schedule_timer)
+        except tk.TclError:
+            pass
+        self.generation_schedule_timer = self.after(2000, self._generation_schedule_tick)
+
+    def _generation_schedule_tick(self):
+        self.generation_schedule_timer = None
+        try:
+            self._maybe_run_scheduled_generation()
+        finally:
+            try:
+                self.generation_schedule_timer = self.after(60000, self._generation_schedule_tick)
+            except tk.TclError:
+                self.generation_schedule_timer = None
+
+    def _maybe_run_scheduled_generation(self):
+        dt = getattr(self, "data_tab", None)
+        if dt is None or dt.generation_running:
+            return
+        dialog = getattr(dt, "generation_dialog", None)
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    return
+            except tk.TclError:
+                pass
+        settings = load_settings(SETTINGS_FILE)
+        schedule = normalize_generation_schedule(
+            settings.get("generation_schedule", self.generation_schedule)
+        )
+        now = datetime.now()
+        due = generation_due_at(schedule, settings.get("generation_last_run"))
+        due_now = due is not None and now >= due
+        pending_data = bool(settings.get("generation_pending_data"))
+        if not due_now and not pending_data:
+            return
+        if settings.get("generation_last_error") and settings.get("generation_last_attempt"):
+            try:
+                last_attempt = datetime.fromisoformat(str(settings["generation_last_attempt"]))
+                if now - last_attempt < timedelta(hours=1):
+                    return
+            except (TypeError, ValueError):
+                pass
+        if not dt.nodes and not dt.relationships:
+            return
+        dt.start_generation(scheduled=True)
 
     def on_tab_change(self, event=None):
         selected = self.notebook.select()
@@ -4382,6 +4989,12 @@ class App(tk.Tk):
             self.settings_tab.refresh()
 
     def on_close(self):
+        if self.generation_schedule_timer:
+            try:
+                self.after_cancel(self.generation_schedule_timer)
+            except tk.TclError:
+                pass
+            self.generation_schedule_timer = None
         unsaved = []
         if self.editor_tab.has_unsaved_changes():
             unsaved.append("the Ontology tab (not saved to ontology.json)")

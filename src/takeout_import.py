@@ -6,6 +6,7 @@ graph and the ontology additions that would be needed. Nothing in this module
 writes to the database or ontology.
 """
 
+import bisect
 import csv
 import html
 import io
@@ -35,7 +36,7 @@ DEFAULT_CATEGORIES = tuple(key for key, _label, phase in CATEGORY_SPECS if phase
 
 DEFAULT_OPTIONS = {
     "youtube_channels": 100,
-    "youtube_videos": 200,
+    "youtube_videos": 1000,
 }
 OPTION_LABELS = {
     "youtube_channels": "YouTube top channels",
@@ -47,6 +48,26 @@ EXCLUDED_NOTE = (
     "Not selected (skipped by your choices): Fit health summary, Play Games, Contacts, "
     "Calendar, Tasks, Play Store app usage/installs."
 )
+
+# Bookmark folders that are structural containers rather than meaningful categories.
+GENERIC_BOOKMARK_FOLDERS = {
+    "bookmarks", "bookmarks bar", "bookmarks toolbar", "bookmarks menu",
+    "other bookmarks", "mobile bookmarks", "favorites", "favorites bar",
+    "imported", "imported from firefox", "imported from chrome", "unsorted",
+    "saved", "bookmark bar", "bookmarks folder",
+}
+
+
+def clean_bookmark_folder(folder):
+    """Return a bookmark folder path without generic root containers."""
+    parts = [part.strip() for part in str(folder or "").replace("\\", "/").split("/") if part.strip()]
+    kept = [part for part in parts if part.casefold() not in GENERIC_BOOKMARK_FOLDERS]
+    return "/".join(kept)
+
+
+# A Chrome history visit is annotated with a search query when it happened within this
+# many seconds after that query.
+SEARCH_VISIT_WINDOW_SECONDS = 600
 
 # Ontology additions the chosen import plan needs (applied only in later phases,
 # never by Phase 0 preview).
@@ -659,6 +680,7 @@ def _parse_youtube(zf, names):
                 "id": video_id,
                 "title": video_title or video_id,
                 "url": f"https://www.youtube.com/watch?v={video_id}",
+                "channel_id": channel_id or "",
                 "channel_name": channel_name or "",
                 "likes": 0,
                 "like_times": [],
@@ -669,6 +691,8 @@ def _parse_youtube(zf, names):
                 video["title"] = video_title
             if channel_name and not video.get("channel_name"):
                 video["channel_name"] = channel_name
+            if channel_id and not video.get("channel_id"):
+                video["channel_id"] = channel_id
             if watched:
                 video["watch_times"].append(dt)
             if liked:
@@ -715,8 +739,10 @@ def _youtube_selection(channels, videos, max_dt, options):
         last_date = max(times).date().isoformat() if times else ""
         video_list.append({
             "id": video["id"], "title": video["title"], "url": video["url"],
+            "channel_id": video.get("channel_id", ""),
             "channel_name": video.get("channel_name", ""),
             "watches": len(watch_times), "likes": video["likes"],
+            "watch_days": len({ts.date() for ts in watch_times if ts is not None}),
             "score": round(score, 2),
             "last": video["last"].isoformat() if video["last"] else "",
             "first_date": first_date,
@@ -731,7 +757,35 @@ def _youtube_selection(channels, videos, max_dt, options):
     eligible_videos = [v for v in video_list if not (v["watches"] > 10 and v["likes"] == 0)]
     excluded_videos = [v for v in video_list if v["watches"] > 10 and v["likes"] == 0]
     selected_channels = channel_list[: min(options["youtube_channels"], len(channel_list))]
-    selected_videos = eligible_videos[: min(options["youtube_videos"], len(eligible_videos))]
+    video_limit = min(options["youtube_videos"], len(eligible_videos))
+    # All liked videos are kept first; then videos watched repeatedly or from a followed
+    # channel; then the remaining highest-scoring eligible videos up to the limit.
+    followed_ids = {channel["id"] for channel in selected_channels}
+    followed_names = {channel["name"].strip().lower() for channel in selected_channels if channel["name"]}
+    liked_videos = [v for v in eligible_videos if v["likes"] > 0]
+
+    def is_priority(video):
+        return (
+            video["watches"] >= 2
+            or video.get("channel_id") in followed_ids
+            or (video.get("channel_name") or "").strip().lower() in followed_names
+        )
+
+    selected_videos = liked_videos[:video_limit]
+    chosen = {id(video) for video in selected_videos}
+    for video in eligible_videos:
+        if len(selected_videos) >= video_limit:
+            break
+        if id(video) not in chosen and video["likes"] == 0 and is_priority(video):
+            selected_videos.append(video)
+            chosen.add(id(video))
+    for video in eligible_videos:
+        if len(selected_videos) >= video_limit:
+            break
+        if id(video) not in chosen:
+            selected_videos.append(video)
+            chosen.add(id(video))
+    selected_videos.sort(key=lambda v: (-v["score"], -v["watches"], v["title"].lower()))
     return channel_list, video_list, selected_channels, selected_videos, excluded_videos
 
 
@@ -931,6 +985,7 @@ def _search_query_records(zf):
                 "count": 0,
                 "first_dt": None,
                 "last_dt": None,
+                "events": [],
             }
             by_query[query] = record
             order.append(query)
@@ -939,6 +994,7 @@ def _search_query_records(zf):
             record["url"] = url
         dt = _parse_activity_date(body)
         if dt is not None:
+            record["events"].append(dt)
             if record["first_dt"] is None or dt < record["first_dt"]:
                 record["first_dt"] = dt
             if record["last_dt"] is None or dt > record["last_dt"]:
@@ -956,6 +1012,7 @@ def _search_query_records(zf):
             "first_datetime": first_datetime,
             "last_date": last_date,
             "last_datetime": last_datetime,
+            "event_times": [dt.strftime("%Y-%m-%dT%H:%M:%SZ") for dt in record["events"]],
         })
     return bodies, action_counts, records
 
@@ -1008,17 +1065,44 @@ def _preview_search(zf, names, existing, options):
 def _parse_chrome(zf):
     bookmarks = []
     bm_text = _read_text(zf, "Takeout/Chrome/Bookmarks.html")
-    for match in re.finditer(r"<A\s+([^>]*)>(.*?)</A>", bm_text, re.I | re.S):
-        attrs, label = match.group(1), match.group(2)
+    # Chrome's export nests bookmarks in <DL> lists under <H3> folder headings.
+    # Walk the tags in order so each bookmark keeps its folder path.
+    token_re = re.compile(
+        r"<DL[^>]*>|</DL>|<H3[^>]*>(.*?)</H3>|<A\s+([^>]*)>(.*?)</A>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    folder_stack = []
+    pending_folder = None
+    for match in token_re.finditer(bm_text):
+        token = match.group(0)
+        upper = token[:4].upper()
+        if upper == "<DL>":
+            folder_stack.append(pending_folder)
+            pending_folder = None
+            continue
+        if upper == "</DL":
+            if folder_stack:
+                folder_stack.pop()
+            pending_folder = None
+            continue
+        if match.group(1) is not None:
+            text = html.unescape(re.sub(r"<[^>]+>", "", match.group(1))).strip()
+            pending_folder = text or None
+            continue
+        if match.group(2) is None:
+            continue
+        attrs, label = match.group(2), match.group(3)
         href = re.search(r'HREF\s*=\s*["\']([^"\']*)["\']', attrs, re.I)
         add_date = re.search(r'ADD_DATE\s*=\s*["\']?(\d+)', attrs, re.I)
         url = html.unescape(href.group(1)).strip() if href else ""
         if not url or url.lower().startswith(("javascript:", "place:", "chrome:", "about:", "data:")):
             continue
+        folder_parts = [part for part in folder_stack if part]
         bookmarks.append({
             "url": url,
             "title": html.unescape(re.sub(r"<[^>]+>", "", label)).strip(),
             "added": int(add_date.group(1)) if add_date else None,
+            "folder": clean_bookmark_folder("/".join(folder_parts)),
         })
     history = []
     try:
@@ -1062,6 +1146,7 @@ def _chrome_bookmark_records(bookmarks):
                 "added": added,
                 "date": date_str,
                 "dateTime": datetime_str,
+                "folder": clean_bookmark_folder(bookmark.get("folder")),
             }
             by_key[key] = record
             order.append(key)
@@ -1071,6 +1156,8 @@ def _chrome_bookmark_records(bookmarks):
             incoming_added = int(added) if added is not None else None
         except (TypeError, ValueError):
             previous_added = incoming_added = None
+        if not record.get("folder") and bookmark.get("folder"):
+            record["folder"] = clean_bookmark_folder(bookmark.get("folder"))
         if not record["title"]:
             record["title"] = title
         if incoming_added is not None and (previous_added is None or incoming_added > previous_added):
@@ -1124,6 +1211,61 @@ def _chrome_history_records(history):
     for key in order:
         by_key[key]["occurrences"].sort(key=lambda item: item["dateTime"], reverse=True)
     return [by_key[key] for key in order]
+
+
+def _parse_iso_utc(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _annotate_search_context(search_records, history_records, window_seconds=SEARCH_VISIT_WINDOW_SECONDS):
+    """Annotate Chrome history visits with the search query that preceded them.
+
+    Each history record gets a search_context string when a visit falls within
+    window_seconds after a search event. Returns the number of records annotated.
+    """
+    events = []
+    for record in search_records or []:
+        query = str(record.get("query") or "").strip()
+        if not query:
+            continue
+        times = record.get("event_times") or []
+        if not times and record.get("first_datetime"):
+            times = [record["first_datetime"]]
+        for text in times:
+            dt = _parse_iso_utc(text)
+            if dt is not None:
+                events.append((dt, query))
+    if not events:
+        return 0
+    events.sort(key=lambda pair: pair[0])
+    event_times = [dt for dt, _query in events]
+    annotated = 0
+    for record in history_records or []:
+        contexts = []
+        for occurrence in record.get("occurrences") or []:
+            visit = _parse_iso_utc(occurrence.get("dateTime") or "")
+            if visit is None:
+                continue
+            index = bisect.bisect_right(event_times, visit) - 1
+            if index < 0:
+                continue
+            query_time, query = events[index]
+            delta = (visit - query_time).total_seconds()
+            if 0 <= delta <= window_seconds and query not in contexts:
+                contexts.append(query)
+        if contexts:
+            record["search_context"] = "; ".join(contexts[:3])
+            annotated += 1
+    return annotated
 
 
 def _preview_chrome(zf, names, existing, options):
@@ -1802,9 +1944,15 @@ def phase3_payload(zip_path, categories=None):
                 result["search"] = {"queries": records}
             if "chrome" in selected:
                 raw_bookmarks, raw_history = _parse_chrome(zf)
+                chrome_history = _chrome_history_records(raw_history)
+                search_records = result["search"]["queries"] if "search" in selected else []
+                if not search_records:
+                    _bodies, _actions, search_records = _search_query_records(zf)
+                annotated = _annotate_search_context(search_records, chrome_history)
                 result["chrome"] = {
                     "bookmarks": _chrome_bookmark_records(raw_bookmarks),
-                    "history": _chrome_history_records(raw_history),
+                    "history": chrome_history,
+                    "search_context_linked": annotated,
                 }
     except zipfile.BadZipFile as error:
         raise ValueError(f"{zip_path.name} is not a valid ZIP archive: {error}") from None

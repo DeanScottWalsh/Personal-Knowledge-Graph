@@ -1,2 +1,4 @@
 pypdf>=7.4.2
 fonttools>=4.69.0
+# Optional: local embeddings for "Generate topics and genres" (downloads a small ONNX model on first use)
+fastembed>=0.4
