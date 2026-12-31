@@ -276,6 +276,20 @@ def load_graph(path, ontology):
             ):
                 props[name] = decode(value, property_type(ontology, labels, name), number)
             nodes.append({"id": f"n{row_id}", "labels": labels, "props": props})
+        # Legacy databases represented YouTube channels with a Channel node label;
+        # if the ontology no longer defines that label, migrate them to Resource type 'channel'.
+        if not any(nt.name == "Channel" for nt in ontology.node_types):
+            for node in nodes:
+                if "Channel" not in node["labels"]:
+                    continue
+                mapped_labels = []
+                for label in node["labels"]:
+                    mapped = "Resource" if label == "Channel" else label
+                    if mapped not in mapped_labels:
+                        mapped_labels.append(mapped)
+                node["labels"] = tuple(mapped_labels)
+                node["props"]["type"] = "channel"
+                node["props"].pop("platform", None)
         session_ids = {}
         labels_by_id = {}
         for node in nodes:

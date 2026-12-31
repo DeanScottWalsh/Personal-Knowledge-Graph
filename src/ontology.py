@@ -159,6 +159,14 @@ NODE_TYPES: tuple[NodeType, ...] = (
         PropertyDef("lastVisited", "date"),
     )),
     NodeType("Genre", (PropertyDef("name", required=True),)),
+    NodeType("Place", (
+        PropertyDef("name", required=True),
+        PropertyDef("address"),
+        PropertyDef("category"),
+        PropertyDef("url"),
+        PropertyDef("lastVisited", "date"),
+        PropertyDef("visitCount", "int"),
+    )),
 )
 
 PERSON_CONNECTION_TYPES = ("partner", "family", "friend", "colleague", "follows", "admires", "dislikes")
@@ -202,6 +210,27 @@ RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
         "Person",
         (PropertyDef("type", choices=PERSON_CONNECTION_TYPES),),
     ),
+    RelationshipType(
+        "FOLLOWS",
+        "Person",
+        "Resource",
+        (
+            PropertyDef("watchCount", "int"),
+            PropertyDef("lastWatched", "date"),
+            PropertyDef("likedCount", "int"),
+        ),
+    ),
+    RelationshipType(
+        "VISITED",
+        "Person",
+        "Place",
+        (
+            PropertyDef("count", "int"),
+            PropertyDef("first", "date"),
+            PropertyDef("last", "date"),
+        ),
+    ),
+    RelationshipType("SAVED", "Person", "Place"),
 )
 
 

@@ -1022,25 +1022,28 @@ class TakeoutPreviewDialog(tk.Toplevel):
 
         opts_box = ttk.LabelFrame(outer, text="Limits for aggregated categories", padding=6)
         opts_box.pack(fill="x", pady=(0, 6))
-        for column, key in enumerate(("youtube_channels", "youtube_videos", "search_keywords")):
-            ttk.Label(opts_box, text=takeout_import.OPTION_LABELS[key] + ":").grid(
-                row=0, column=column * 2, sticky="w", padx=(0 if column == 0 else 12, 2)
+        for index, key in enumerate(takeout_import.DEFAULT_OPTIONS):
+            option_frame = ttk.Frame(opts_box)
+            option_frame.grid(
+                row=index // 3, column=index % 3, sticky="w",
+                padx=(0 if index % 3 == 0 else 12, 0), pady=1,
             )
+            ttk.Label(option_frame, text=takeout_import.OPTION_LABELS[key] + ":").pack(side="left", padx=(0, 2))
             var = tk.StringVar(value=str(takeout_import.DEFAULT_OPTIONS[key]))
             self.option_vars[key] = var
-            ttk.Entry(opts_box, textvariable=var, width=6).grid(row=0, column=column * 2 + 1, sticky="w")
+            ttk.Entry(option_frame, textvariable=var, width=6).pack(side="left")
 
         action_row = ttk.Frame(outer)
         action_row.pack(fill="x", pady=(0, 6))
         self.preview_button = ttk.Button(action_row, text="Preview selected (dry run)", command=self.run_preview)
         self.preview_button.pack(side="left")
         self.import_button = ttk.Button(
-            action_row, text="Import Phase 1 selected", command=self.import_selected, state="disabled"
+            action_row, text="Import selected", command=self.import_selected, state="disabled"
         )
         self.import_button.pack(side="left", padx=(6, 0))
         ttk.Label(
             action_row,
-            text="Preview is read-only; Import Phase 1 adds selected Phase 1 categories to the Data tab only.",
+            text="Preview is read-only; Import adds selected Phase 1/2/3/4 categories to the Data tab only.",
             foreground="#555555",
         ).pack(side="left", padx=10)
         self.close_button = ttk.Button(action_row, text="Close", command=self.close)
@@ -1119,7 +1122,7 @@ class TakeoutPreviewDialog(tk.Toplevel):
         self._preview_signature = self.current_signature()
         self.last_text = takeout_import.format_preview(report)
         self.set_report(self.last_text)
-        if any(key in takeout_import.DEFAULT_CATEGORIES for key in categories):
+        if any(key in takeout_import.IMPORTABLE_CATEGORIES for key in categories):
             self.import_button.configure(state="normal")
         self.data_tab.status.set(
             f"Takeout dry-run preview: {report['totals']['nodes']} candidate nodes, "
@@ -1128,8 +1131,19 @@ class TakeoutPreviewDialog(tk.Toplevel):
         )
 
     def format_import_result(self, result):
+        phases = {
+            takeout_import.CATEGORY_PHASES.get(key)
+            for key in result.get("categories", {})
+            if takeout_import.CATEGORY_PHASES.get(key)
+        }
+        if len(phases) == 1:
+            phase_title = f"PHASE {next(iter(phases))}"
+        elif phases:
+            phase_title = "PHASES " + "-".join(str(phase) for phase in sorted(phases))
+        else:
+            phase_title = "IMPORT"
         lines = [
-            "GOOGLE TAKEOUT PHASE 1 IMPORT COMPLETE",
+            f"GOOGLE TAKEOUT {phase_title} IMPORT COMPLETE",
             "",
             result["status"],
             "",
@@ -1139,7 +1153,7 @@ class TakeoutPreviewDialog(tk.Toplevel):
         for key, stats in result.get("categories", {}).items():
             lines.append(f"- {takeout_import.CATEGORY_LABELS.get(key, key)}: {stats}")
         if result.get("ontology_updated"):
-            lines.append("Ontology: added Resource.type choice 'book' and saved it to the ontology file.")
+            lines.append("Ontology: approved additions needed by the import were added and saved to the ontology file.")
         if result.get("negatives_saved"):
             lines.append(f"Saved {result['negatives_saved']} negative preference(s) to settings.")
         if result.get("skipped_categories"):
@@ -1154,14 +1168,15 @@ class TakeoutPreviewDialog(tk.Toplevel):
         return "\n".join(lines)
 
     def import_selected(self):
-        """Run the Phase 1 import for selected Phase 1 categories after confirmation."""
+        """Run the import for selected Phase 1/2/3/4 categories after confirmation."""
         categories = self.selected_categories()
-        phase1 = [key for key in categories if key in takeout_import.DEFAULT_CATEGORIES]
-        if not phase1:
+        importable = [key for key in categories if key in takeout_import.IMPORTABLE_CATEGORIES]
+        if not importable:
             messagebox.showinfo(
                 "Import Google Takeout",
-                "Phase 1 imports only: NotebookLM, Keep notes, Saved lists/Discover likes and Play Books. "
-                "Select at least one of these categories.",
+                "Import is available for Phase 1, Phase 2, Phase 3 and Phase 4 categories: NotebookLM, Keep notes, "
+                "Saved lists/Discover likes, Play Books, YouTube, Google News, Search queries, Chrome bookmarks/history "
+                "and Maps places. Select at least one of these categories.",
                 parent=self,
             )
             return
@@ -1169,17 +1184,17 @@ class TakeoutPreviewDialog(tk.Toplevel):
             self.run_preview()
         if self.last_report is None:
             return
-        skipped = [key for key in categories if key not in phase1]
-        phase1_results = [r for r in self.last_report["categories"] if r["key"] in phase1]
-        node_total = sum(sum(r["nodes"].values()) for r in phase1_results)
-        rel_total = sum(sum(r["relationships"].values()) for r in phase1_results)
-        dup_total = sum(r["duplicates"] for r in phase1_results)
+        skipped = [key for key in categories if key not in importable]
+        selected_results = [r for r in self.last_report["categories"] if r["key"] in importable]
+        node_total = sum(sum(r["nodes"].values()) for r in selected_results)
+        rel_total = sum(sum(r["relationships"].values()) for r in selected_results)
+        dup_total = sum(r["duplicates"] for r in selected_results)
         lines = [
-            f"Import Phase 1 data from {Path(self.path_var.get().strip()).name} into the Data tab?",
+            f"Import Google Takeout data from {Path(self.path_var.get().strip()).name} into the Data tab?",
             "",
         ]
-        for key in phase1:
-            result = next((r for r in phase1_results if r["key"] == key), None)
+        for key in importable:
+            result = next((r for r in selected_results if r["key"] == key), None)
             if result is not None:
                 lines.append(
                     f"- {result['label']}: {sum(result['nodes'].values())} candidate nodes, "
@@ -1189,10 +1204,28 @@ class TakeoutPreviewDialog(tk.Toplevel):
         lines.append(
             f"Estimated new: {node_total} nodes, {rel_total} relationships; {dup_total} duplicates skipped."
         )
-        if "books" in phase1 or "notebooklm" in phase1:
+        phase1_selected = [key for key in importable if key in takeout_import.DEFAULT_CATEGORIES]
+        phase2_selected = [key for key in importable if takeout_import.CATEGORY_PHASES.get(key) == 2]
+        phase3_selected = [key for key in importable if takeout_import.CATEGORY_PHASES.get(key) == 3]
+        phase4_selected = [key for key in importable if takeout_import.CATEGORY_PHASES.get(key) == 4]
+        if phase1_selected:
             lines.append(
-                "Approved ontology changes (only if not already present): Resource.type choices 'book'/'chat' "
+                "Approved ontology changes if not already present: Resource.type choices 'book'/'chat' "
                 "and Question.promptType."
+            )
+        if "youtube" in phase2_selected:
+            lines.append(
+                "Approved ontology changes if not already present: Resource.type choice 'channel', "
+                "Person -[FOLLOWS]-> Resource, and INTERACTION kind choices 'watched'/'liked'."
+            )
+        if "search" in phase3_selected:
+            lines.append(
+                "Approved ontology changes if not already present: Resource.type choice 'searchQuery'."
+            )
+        if "maps" in phase4_selected:
+            lines.append(
+                "Approved ontology changes if not already present: Place label, Person -[VISITED]-> Place "
+                "and Person -[SAVED]-> Place."
             )
         if skipped:
             lines.append(
@@ -1200,12 +1233,12 @@ class TakeoutPreviewDialog(tk.Toplevel):
                 + ", ".join(takeout_import.CATEGORY_LABELS[key] for key in skipped)
             )
         lines.append("Data is added to the Data tab; click Save to database to keep it.")
-        if not messagebox.askyesno("Import Google Takeout (Phase 1)", "\n".join(lines), parent=self):
+        if not messagebox.askyesno("Import Google Takeout", "\n".join(lines), parent=self):
             self.data_tab.status.set("Takeout import cancelled.")
             return
         try:
             result = self.data_tab.import_takeout_archive(
-                self.path_var.get().strip(), categories=phase1, options=self.read_options()
+                self.path_var.get().strip(), categories=importable, options=self.read_options()
             )
         except Exception as error:
             self.last_import = None
@@ -1252,6 +1285,7 @@ class DataTab(ttk.Frame):
         self.expanded_node_ids = set()
         self.shown_node_ids = set()
         self.extra_shown_relationships = []
+        self._extra_shown_rel_ids = set()
         self._suspend_tree_select = False
 
         self.canvas = tk.Canvas(self, highlightthickness=0)
@@ -2110,8 +2144,9 @@ class DataTab(ttk.Frame):
         self.editing = None
         if self.lazy_view:
             self.shown_node_ids.update((from_id, to_id))
-            if not any(rel is r for r in self.extra_shown_relationships):
+            if id(rel) not in self._extra_shown_rel_ids:
                 self.extra_shown_relationships.append(rel)
+                self._extra_shown_rel_ids.add(id(rel))
         self.refresh_tree()
         self.status.set(f"Saved changes to {self.describe_relationship(rel)}")
         self.entries = {}
@@ -2252,7 +2287,7 @@ class DataTab(ttk.Frame):
             return True
         if rel["source"] in self.expanded_node_ids or rel["target"] in self.expanded_node_ids:
             return True
-        return any(rel is shown for shown in self.extra_shown_relationships)
+        return id(rel) in self._extra_shown_rel_ids
 
     def set_lazy_view(self, lazy=True):
         """Switch between the compact lazy Data view and the full all-rows view."""
@@ -2260,6 +2295,7 @@ class DataTab(ttk.Frame):
         self.expanded_node_ids.clear()
         self.shown_node_ids.clear()
         self.extra_shown_relationships.clear()
+        self._extra_shown_rel_ids.clear()
         if hasattr(self, "data_label"):
             if lazy:
                 self.data_label.configure(
@@ -2302,8 +2338,10 @@ class DataTab(ttk.Frame):
             if node["id"] not in node_ids_before:
                 self.shown_node_ids.add(node["id"])
         for rel in self.relationships:
-            if id(rel) not in rel_ids_before and not any(rel is shown for shown in self.extra_shown_relationships):
+            rel_id = id(rel)
+            if rel_id not in rel_ids_before and rel_id not in self._extra_shown_rel_ids:
                 self.extra_shown_relationships.append(rel)
+                self._extra_shown_rel_ids.add(rel_id)
                 self.shown_node_ids.add(rel["source"])
                 self.shown_node_ids.add(rel["target"])
 
@@ -2321,6 +2359,7 @@ class DataTab(ttk.Frame):
             self.extra_shown_relationships = [
                 rel for rel in self.extra_shown_relationships if id(rel) in current_rel_ids
             ]
+            self._extra_shown_rel_ids = {id(rel) for rel in self.extra_shown_relationships}
         selected = self.filter_label
         nodes_by_id = {node["id"]: node for node in self.nodes}
         titles = {}
@@ -2432,17 +2471,18 @@ class DataTab(ttk.Frame):
                         f"{label} requires a unique value for {shown}"
                     )
                 seen[identity] = node
+        nodes_by_id = {node["id"]: node for node in self.nodes}
         for rel in self.relationships:
-            source = self.node_by_id(rel["source"])
-            target = self.node_by_id(rel["target"])
+            source = nodes_by_id.get(rel["source"])
+            target = nodes_by_id.get(rel["target"])
             allowed = [
                 rt for rt in ontology.relationship_types
                 if rt.name == rel["type"] and rt.source in source["labels"] and rt.target in target["labels"]
             ]
             if not allowed:
-                raise ValueError(f"{self.describe_relationship(rel)} is not allowed by the ontology")
+                raise ValueError(f"{self.describe_relationship(rel, nodes_by_id)} is not allowed by the ontology")
             if len(allowed) == 1:
-                self.check_relationship_props(rel, allowed[0])
+                self.check_relationship_props(rel, allowed[0], nodes_by_id)
                 continue
             # A node with several labels (for example Activity + Topic) can match more than
             # one relationship definition. Accept the edge when any matching definition fits
@@ -2451,7 +2491,7 @@ class DataTab(ttk.Frame):
             best_error = None
             for rt in allowed:
                 try:
-                    self.check_relationship_props(rel, rt)
+                    self.check_relationship_props(rel, rt, nodes_by_id)
                     best_error = None
                     break
                 except ValueError as error:
@@ -2466,15 +2506,20 @@ class DataTab(ttk.Frame):
             if best_error is not None:
                 raise best_error
 
-    def check_relationship_props(self, rel, rel_type):
+    def check_relationship_props(self, rel, rel_type, nodes_by_id=None):
+        description = self.describe_relationship(rel, nodes_by_id)
         for prop in rel_type.properties:
             if prop.required and not rel["props"].get(prop.name):
-                raise ValueError(f"{self.describe_relationship(rel)}: '{prop.name}' is required")
-            check_type(self.describe_relationship(rel), prop, rel["props"].get(prop.name))
+                raise ValueError(f"{description}: '{prop.name}' is required")
+            check_type(description, prop, rel["props"].get(prop.name))
 
-    def describe_relationship(self, rel):
-        source = self.node_by_id(rel["source"])
-        target = self.node_by_id(rel["target"])
+    def describe_relationship(self, rel, nodes_by_id=None):
+        if nodes_by_id is None:
+            source = self.node_by_id(rel["source"])
+            target = self.node_by_id(rel["target"])
+        else:
+            source = nodes_by_id.get(rel["source"])
+            target = nodes_by_id.get(rel["target"])
         text = f"{self.node_title(source)} -[{rel['type']}]-> {self.node_title(target)}"
         if rel["props"]:
             text += " {" + ", ".join(f"{name}={format_value(value)}" for name, value in rel["props"].items()) + "}"
@@ -2607,20 +2652,204 @@ class DataTab(ttk.Frame):
             settings_tab.refresh()
         return True
 
+    def ensure_ontology_phase2_additions(self):
+        """Ensure the Resource 'channel' type, FOLLOWS and watched/liked INTERACTION kind exist."""
+        ontology = self.ontology()
+        changed = False
+        node_types = []
+        for nt in ontology.node_types:
+            if nt.name == "Channel":
+                changed = True
+                continue
+            if nt.name == "Resource":
+                type_prop = next((prop for prop in nt.properties if prop.name == "type"), None)
+                if type_prop is not None and type_prop.choices and "channel" not in type_prop.choices:
+                    new_prop = PropertyDef(
+                        type_prop.name, type_prop.type, type_prop.required,
+                        type_prop.low, type_prop.high, type_prop.unit,
+                        tuple(type_prop.choices) + ("channel",),
+                    )
+                    nt = NodeType(nt.name, tuple(new_prop if prop.name == "type" else prop for prop in nt.properties))
+                    changed = True
+            node_types.append(nt)
+        relationship_types = []
+        interaction_found = False
+        follows_found = False
+        for rt in ontology.relationship_types:
+            if rt.name == "INTERACTION" and rt.source == "Person" and rt.target == "Resource":
+                interaction_found = True
+                kind_prop = next((prop for prop in rt.properties if prop.name == "kind"), None)
+                if kind_prop is None:
+                    new_props = tuple(rt.properties) + (
+                        PropertyDef("kind", choices=("visit", "modified", "bookmarked", "watched", "liked")),
+                    )
+                    relationship_types.append(RelationshipType(rt.name, rt.source, rt.target, new_props))
+                    changed = True
+                else:
+                    missing = tuple(value for value in ("watched", "liked") if value not in kind_prop.choices)
+                    if missing:
+                        new_props = tuple(
+                            PropertyDef(
+                                prop.name, prop.type, prop.required, prop.low, prop.high, prop.unit,
+                                tuple(prop.choices) + missing,
+                            ) if prop.name == "kind" else prop
+                            for prop in rt.properties
+                        )
+                        relationship_types.append(RelationshipType(rt.name, rt.source, rt.target, new_props))
+                        changed = True
+                    else:
+                        relationship_types.append(rt)
+            elif rt.name == "FOLLOWS" and rt.source == "Person":
+                if rt.target == "Channel":
+                    changed = True
+                    continue
+                if rt.target == "Resource":
+                    if follows_found:
+                        changed = True
+                        continue
+                    follows_found = True
+                relationship_types.append(rt)
+            else:
+                relationship_types.append(rt)
+        if not interaction_found:
+            relationship_types.append(RelationshipType(
+                "INTERACTION", "Person", "Resource",
+                (
+                    PropertyDef("date", "date"),
+                    PropertyDef("dateTime"),
+                    PropertyDef("kind", choices=("visit", "modified", "bookmarked", "watched", "liked")),
+                ),
+            ))
+            changed = True
+        if not follows_found:
+            relationship_types.append(RelationshipType(
+                "FOLLOWS", "Person", "Resource",
+                (
+                    PropertyDef("watchCount", "int"),
+                    PropertyDef("lastWatched", "date"),
+                    PropertyDef("likedCount", "int"),
+                ),
+            ))
+            changed = True
+        if not changed:
+            return False
+        new_ontology = Ontology(tuple(node_types), tuple(relationship_types))
+        new_ontology.validate()
+        save_file(new_ontology, DATA_FILE)
+        self.app.ontology = new_ontology
+        editor = getattr(self.app, "editor_tab", None)
+        if editor is not None:
+            editor.show(new_ontology)
+            editor.saved_text = editor.editor_text()
+        settings_tab = getattr(self.app, "settings_tab", None)
+        if settings_tab is not None:
+            settings_tab.refresh()
+        return True
+
+    def ensure_ontology_phase4_additions(self):
+        """Ensure the Place label, VISITED and SAVED relationships exist in the ontology."""
+        ontology = self.ontology()
+        changed = False
+        node_types = list(ontology.node_types)
+        if not any(nt.name == "Place" for nt in node_types):
+            node_types.append(NodeType("Place", (
+                PropertyDef("name", required=True),
+                PropertyDef("address"),
+                PropertyDef("category"),
+                PropertyDef("url"),
+                PropertyDef("lastVisited", "date"),
+                PropertyDef("visitCount", "int"),
+            )))
+            changed = True
+        relationship_types = list(ontology.relationship_types)
+        if not any(
+            rt.name == "VISITED" and rt.source == "Person" and rt.target == "Place"
+            for rt in relationship_types
+        ):
+            relationship_types.append(RelationshipType(
+                "VISITED", "Person", "Place",
+                (
+                    PropertyDef("count", "int"),
+                    PropertyDef("first", "date"),
+                    PropertyDef("last", "date"),
+                ),
+            ))
+            changed = True
+        if not any(
+            rt.name == "SAVED" and rt.source == "Person" and rt.target == "Place"
+            for rt in relationship_types
+        ):
+            relationship_types.append(RelationshipType("SAVED", "Person", "Place"))
+            changed = True
+        if not changed:
+            return False
+        new_ontology = Ontology(tuple(node_types), tuple(relationship_types))
+        new_ontology.validate()
+        save_file(new_ontology, DATA_FILE)
+        self.app.ontology = new_ontology
+        editor = getattr(self.app, "editor_tab", None)
+        if editor is not None:
+            editor.show(new_ontology)
+            editor.saved_text = editor.editor_text()
+        settings_tab = getattr(self.app, "settings_tab", None)
+        if settings_tab is not None:
+            settings_tab.refresh()
+        return True
+
     def import_takeout_archive(self, archive_path, categories=None, options=None):
-        """Import Phase 1 Google Takeout categories into the Data tab (not saved to DB yet)."""
+        """Import Phase 1/2/3/4 Google Takeout categories into the Data tab (not saved to DB yet)."""
         phase1_keys = tuple(key for key, _label, phase in takeout_import.CATEGORY_SPECS if phase == 1)
-        requested = list(categories) if categories is not None else list(phase1_keys)
-        selected = [key for key in requested if key in phase1_keys]
-        skipped_later = [key for key in requested if key in takeout_import.CATEGORY_LABELS and key not in phase1_keys]
+        phase2_keys = tuple(key for key, _label, phase in takeout_import.CATEGORY_SPECS if phase == 2)
+        phase3_keys = tuple(key for key, _label, phase in takeout_import.CATEGORY_SPECS if phase == 3)
+        phase4_keys = tuple(key for key, _label, phase in takeout_import.CATEGORY_SPECS if phase == 4)
+        importable_keys = phase1_keys + phase2_keys + phase3_keys + phase4_keys
+        requested = list(categories) if categories is not None else list(importable_keys)
+        selected = [key for key in requested if key in importable_keys]
+        selected_phase1 = [key for key in selected if key in phase1_keys]
+        selected_phase2 = [key for key in selected if key in phase2_keys]
+        selected_phase3 = [key for key in selected if key in phase3_keys]
+        selected_phase4 = [key for key in selected if key in phase4_keys]
+        skipped_later = [
+            key for key in requested
+            if key in takeout_import.CATEGORY_LABELS and key not in importable_keys
+        ]
         if not selected:
             raise ValueError(
-                "Select at least one Phase 1 category (NotebookLM, Keep notes, Saved/Discover, Play Books)"
+                "Select at least one Phase 1, Phase 2, Phase 3 or Phase 4 category "
+                "(NotebookLM, Keep, Saved/Discover, Play Books, YouTube, Google News, "
+                "Search queries, Chrome bookmarks/history, Maps places)"
             )
-        payload = takeout_import.phase1_payload(archive_path, selected)
+        payload = {
+            "notebooklm": {"notebooks": []},
+            "keep": [],
+            "saved": {"links": [], "negatives": []},
+            "books": [],
+        }
+        if selected_phase1:
+            payload.update(takeout_import.phase1_payload(archive_path, selected_phase1))
+        phase2 = {
+            "youtube": {"channels": [], "videos": [], "excluded_ads": 0},
+            "news": {"articles": []},
+        }
+        if selected_phase2:
+            phase2_payload = takeout_import.phase2_payload(archive_path, selected_phase2, options=options)
+            phase2["youtube"] = phase2_payload.get("youtube", phase2["youtube"])
+            phase2["news"] = phase2_payload.get("news", phase2["news"])
+        phase3 = {
+            "search": {"queries": []},
+            "chrome": {"bookmarks": [], "history": []},
+        }
+        if selected_phase3:
+            phase3_payload = takeout_import.phase3_payload(archive_path, selected_phase3)
+            phase3["search"] = phase3_payload.get("search", phase3["search"])
+            phase3["chrome"] = phase3_payload.get("chrome", phase3["chrome"])
+        phase4 = {"maps": {"places": [], "counts": {}, "warnings": []}}
+        if selected_phase4:
+            phase4_payload = takeout_import.phase4_payload(archive_path, selected_phase4)
+            phase4["maps"] = phase4_payload.get("maps", phase4["maps"])
         today = date.today().isoformat()
         ontology_updated = False
-        if "books" in selected and payload.get("books"):
+        if "books" in selected_phase1 and payload.get("books"):
             ontology_updated = self.ensure_ontology_resource_type_choice("book") or ontology_updated
         needs_chat_choice = any(
             question.get("response")
@@ -2630,10 +2859,21 @@ class DataTab(ttk.Frame):
         )
         if needs_chat_choice:
             ontology_updated = self.ensure_ontology_resource_type_choice("chat") or ontology_updated
+        if "youtube" in selected_phase2:
+            ontology_updated = self.ensure_ontology_phase2_additions() or ontology_updated
+        if "search" in selected_phase3 and phase3.get("search", {}).get("queries"):
+            ontology_updated = self.ensure_ontology_resource_type_choice("searchQuery") or ontology_updated
+        if "maps" in selected_phase4:
+            ontology_updated = self.ensure_ontology_phase4_additions() or ontology_updated
         ontology = self.ontology()
         node_ids_before, rel_ids_before = self.visible_snapshot()
         current_identities = set()
         url_index = {}
+        resource_urls_by_type = {}
+        resource_names_by_type = {}
+        existing_channels_by_url = {}
+        existing_channels_by_name = {}
+        existing_places_by_name = {}
 
         def norm_url(url):
             return str(url or "").strip().rstrip("/").lower()
@@ -2642,15 +2882,35 @@ class DataTab(ttk.Frame):
             identity = node_identity(existing, ontology)
             if identity is not None:
                 current_identities.add(repr(identity))
-            url = (existing.get("props") or {}).get("url")
+            props = existing.get("props") or {}
+            url = props.get("url")
             if isinstance(url, str) and url.strip():
                 url_index.setdefault(norm_url(url), existing)
+            if "Resource" in existing["labels"]:
+                resource_type = props.get("type")
+                if isinstance(resource_type, str) and resource_type.strip():
+                    resource_type = resource_type.strip()
+                    if isinstance(url, str) and url.strip():
+                        resource_urls_by_type.setdefault(resource_type, set()).add(norm_url(url))
+                    rname = props.get("name")
+                    if isinstance(rname, str) and rname.strip():
+                        resource_names_by_type.setdefault(resource_type, set()).add(rname.strip().lower())
+            if "Resource" in existing["labels"] and props.get("type") == "channel":
+                if isinstance(url, str) and url.strip():
+                    existing_channels_by_url.setdefault(norm_url(url), existing)
+                cname = props.get("name")
+                if isinstance(cname, str) and cname.strip():
+                    existing_channels_by_name.setdefault(cname.strip().lower(), existing)
+            if "Place" in existing["labels"]:
+                pname = props.get("name")
+                if isinstance(pname, str) and pname.strip():
+                    existing_places_by_name.setdefault(pname.strip().lower(), existing)
 
         new_nodes = 0
         new_relationships = 0
         duplicates_skipped = 0
         category_counts = {}
-        warnings = []
+        warnings = list(phase4.get("maps", {}).get("warnings", []))
 
         def unique_identity_props(labels, props):
             props = dict(props)
@@ -2684,6 +2944,25 @@ class DataTab(ttk.Frame):
             url = props.get("url")
             if isinstance(url, str) and url.strip():
                 url_index.setdefault(norm_url(url), node)
+            if "Resource" in labels:
+                resource_type = props.get("type")
+                if isinstance(resource_type, str) and resource_type.strip():
+                    resource_type = resource_type.strip()
+                    if isinstance(url, str) and url.strip():
+                        resource_urls_by_type.setdefault(resource_type, set()).add(norm_url(url))
+                    rname = props.get("name")
+                    if isinstance(rname, str) and rname.strip():
+                        resource_names_by_type.setdefault(resource_type, set()).add(rname.strip().lower())
+            if "Resource" in labels and props.get("type") == "channel":
+                if isinstance(url, str) and url.strip():
+                    existing_channels_by_url.setdefault(norm_url(url), node)
+                cname = props.get("name")
+                if isinstance(cname, str) and cname.strip():
+                    existing_channels_by_name.setdefault(cname.strip().lower(), node)
+            if "Place" in labels:
+                pname = props.get("name")
+                if isinstance(pname, str) and pname.strip():
+                    existing_places_by_name.setdefault(pname.strip().lower(), node)
             new_nodes += 1
             return node
 
@@ -2869,6 +3148,240 @@ class DataTab(ttk.Frame):
                 stats["books"] += 1
             category_counts["books"] = stats
 
+        if "youtube" in selected_phase2:
+            stats = {
+                "channels": 0, "videos": 0, "follows": 0, "interactions": 0,
+                "excluded_ads": int(phase2.get("youtube", {}).get("excluded_ads") or 0),
+            }
+            youtube = phase2.get("youtube", {})
+            for channel in youtube.get("channels", []):
+                url = channel.get("url") or ""
+                channel_name = str(channel.get("name") or "").strip()
+                existing_channel = (
+                    existing_channels_by_url.get(norm_url(url))
+                    or existing_channels_by_name.get(channel_name.lower())
+                )
+                if existing_channel is not None:
+                    duplicates_skipped += 1
+                    continue
+                channel_node = add_node(("Resource",), {
+                    "name": channel_name or "YouTube channel",
+                    "url": url,
+                    "type": "channel",
+                    "description": channel.get("description") or "",
+                })
+                stats["channels"] += 1
+                if person_id is not None:
+                    rel_props = {
+                        "watchCount": int(channel.get("watches") or 0),
+                        "likedCount": int(channel.get("likes") or 0),
+                    }
+                    if channel.get("last_date"):
+                        rel_props["lastWatched"] = channel["last_date"]
+                    if add_rel_unique(person_id, "FOLLOWS", channel_node["id"], rel_props):
+                        stats["follows"] += 1
+            for video in youtube.get("videos", []):
+                url = video.get("url") or ""
+                if not url or existing_resource_by_url(url) is not None:
+                    duplicates_skipped += 1
+                    continue
+                video_props = {
+                    "name": video.get("title") or "YouTube video",
+                    "url": url,
+                    "type": "youTubeVideo",
+                    "description": (
+                        f"YouTube video by {video.get('channel_name') or 'unknown channel'} "
+                        "imported from Google Takeout"
+                    ),
+                }
+                if video.get("first_date"):
+                    video_props["savedDate"] = video["first_date"]
+                if video.get("last_date"):
+                    video_props["lastVisited"] = video["last_date"]
+                video_node = add_node(("Resource",), video_props)
+                stats["videos"] += 1
+                if person_id is not None:
+                    if int(video.get("watches") or 0) > 0:
+                        interaction_props = {"kind": "watched"}
+                        if video.get("last_watch_date"):
+                            interaction_props["date"] = video["last_watch_date"]
+                        if video.get("last_watch_datetime"):
+                            interaction_props["dateTime"] = video["last_watch_datetime"]
+                        if add_rel_unique(person_id, "INTERACTION", video_node["id"], interaction_props):
+                            stats["interactions"] += 1
+                    if int(video.get("likes") or 0) > 0:
+                        interaction_props = {"kind": "liked"}
+                        if video.get("last_like_date"):
+                            interaction_props["date"] = video["last_like_date"]
+                        if video.get("last_like_datetime"):
+                            interaction_props["dateTime"] = video["last_like_datetime"]
+                        if add_rel_unique(person_id, "INTERACTION", video_node["id"], interaction_props):
+                            stats["interactions"] += 1
+            category_counts["youtube"] = stats
+
+        if "news" in selected_phase2:
+            stats = {"resources": 0, "topics": 0, "about_links": 0}
+            news_topic = next(
+                (
+                    n for n in self.nodes
+                    if "Topic" in n["labels"] and str(n["props"].get("name") or "").strip().lower() == "news"
+                ),
+                None,
+            )
+            if news_topic is None:
+                news_topic = add_node(("Topic",), {
+                    "name": "News",
+                    "description": "News stories read in Google News (Google Takeout), linked with Resource -[ABOUT]-> Topic.",
+                    "keywords": ["news"],
+                })
+                stats["topics"] += 1
+            else:
+                duplicates_skipped += 1
+            for article in phase2.get("news", {}).get("articles", []):
+                url = article.get("url") or ""
+                if not url or existing_resource_by_url(url) is not None:
+                    duplicates_skipped += 1
+                    continue
+                resource_props = {
+                    "name": article.get("title") or url,
+                    "url": url,
+                    "type": "article",
+                    "description": (
+                        f"Google News story from {article.get('domain') or 'news source'} "
+                        f"(read {int(article.get('reads') or 1)} time(s))"
+                    ),
+                }
+                if article.get("first_date"):
+                    resource_props["savedDate"] = article["first_date"]
+                if article.get("last_date"):
+                    resource_props["lastVisited"] = article["last_date"]
+                resource = add_node(("Resource",), resource_props)
+                stats["resources"] += 1
+                if add_rel_unique(resource["id"], "ABOUT", news_topic["id"], {"strength": 100.0}):
+                    stats["about_links"] += 1
+            category_counts["news"] = stats
+
+        if "search" in selected_phase3:
+            stats = {"queries": 0}
+            existing_query_names = resource_names_by_type.setdefault("searchQuery", set())
+            existing_query_urls = resource_urls_by_type.setdefault("searchQuery", set())
+            for record in phase3.get("search", {}).get("queries", []):
+                query = str(record.get("query") or "").strip()
+                url = str(record.get("url") or "").strip()
+                key = norm_url(url)
+                if not query or not url:
+                    continue
+                if query.lower() in existing_query_names or key in existing_query_urls:
+                    duplicates_skipped += 1
+                    continue
+                count = int(record.get("count") or 1)
+                description = f"Google Search query (searched {count} time(s)"
+                first_text = record.get("first_datetime") or record.get("first_date") or ""
+                last_text = record.get("last_datetime") or record.get("last_date") or ""
+                if first_text:
+                    description += f"; first {first_text}"
+                if last_text:
+                    description += f"; last {last_text}"
+                description += ")"
+                props = {
+                    "name": query,
+                    "url": url,
+                    "type": "searchQuery",
+                    "description": description,
+                }
+                if record.get("first_date"):
+                    props["savedDate"] = record["first_date"]
+                if record.get("last_date"):
+                    props["lastVisited"] = record["last_date"]
+                add_node(("Resource",), props)
+                stats["queries"] += 1
+            category_counts["search"] = stats
+
+        if "chrome" in selected_phase3:
+            stats = {"bookmarks": 0, "history_urls": 0, "visits": 0, "interactions": 0}
+            existing_bookmark_urls = resource_urls_by_type.setdefault("bookmark", set())
+            existing_history_urls = resource_urls_by_type.setdefault("browserHistory", set())
+            for bookmark in phase3.get("chrome", {}).get("bookmarks", []):
+                url = str(bookmark.get("url") or "").strip()
+                key = norm_url(url)
+                if not url or not key or key in existing_bookmark_urls:
+                    duplicates_skipped += 1
+                    continue
+                bookmark_node = add_node(("Resource",), {
+                    "name": bookmark.get("title") or url,
+                    "url": url,
+                    "type": "bookmark",
+                    "savedDate": today,
+                })
+                stats["bookmarks"] += 1
+                if person_id is not None:
+                    rel_props = {"kind": "bookmarked"}
+                    if bookmark.get("date"):
+                        rel_props["date"] = bookmark["date"]
+                    if bookmark.get("dateTime"):
+                        rel_props["dateTime"] = bookmark["dateTime"]
+                    if add_rel_unique(person_id, "INTERACTION", bookmark_node["id"], rel_props):
+                        stats["interactions"] += 1
+            for record in phase3.get("chrome", {}).get("history", []):
+                url = str(record.get("url") or "").strip()
+                key = norm_url(url)
+                if not url or not key or key in existing_history_urls:
+                    duplicates_skipped += 1
+                    continue
+                props = {
+                    "name": record.get("title") or url,
+                    "url": url,
+                    "type": "browserHistory",
+                }
+                if record.get("last_date"):
+                    props["lastVisited"] = record["last_date"]
+                history_node = add_node(("Resource",), props)
+                stats["history_urls"] += 1
+                occurrences = record.get("occurrences") or []
+                stats["visits"] += len(occurrences)
+                if person_id is not None:
+                    for occurrence in occurrences:
+                        rel_props = {"kind": "visit"}
+                        if occurrence.get("date"):
+                            rel_props["date"] = occurrence["date"]
+                        if occurrence.get("dateTime"):
+                            rel_props["dateTime"] = occurrence["dateTime"]
+                        self.relationships.append({
+                            "source": person_id,
+                            "type": "INTERACTION",
+                            "target": history_node["id"],
+                            "props": rel_props,
+                        })
+                        new_relationships += 1
+                        stats["interactions"] += 1
+            category_counts["chrome"] = stats
+
+        if "maps" in selected_phase4:
+            stats = {"places": 0, "saved_links": 0}
+            pre_existing_place_names = set(existing_places_by_name)
+            for place in phase4.get("maps", {}).get("places", []):
+                name = str(place.get("name") or "").strip()
+                if not name:
+                    continue
+                if name.lower() in pre_existing_place_names:
+                    duplicates_skipped += 1
+                    continue
+                props = {"name": name}
+                address = str(place.get("address") or "").strip()
+                category = str(place.get("category") or "").strip()
+                url = str(place.get("url") or "").strip()
+                if address:
+                    props["address"] = address
+                if category:
+                    props["category"] = category
+                if url:
+                    props["url"] = url
+                place_node = add_node(("Place",), props)
+                stats["places"] += 1
+                if person_id is not None and add_rel_unique(person_id, "SAVED", place_node["id"], {}):
+                    stats["saved_links"] += 1
+            category_counts["maps"] = stats
+
         self.mark_new_items_visible(node_ids_before, rel_ids_before)
         had_form_values = self.editing is not None or bool(self.entries)
         if had_form_values:
@@ -2897,20 +3410,58 @@ class DataTab(ttk.Frame):
             )
         if "books" in selected:
             detail_parts.append(f"Play Books: {category_counts.get('books', {}).get('books', 0)} books")
+        if "youtube" in selected_phase2:
+            st = category_counts.get("youtube", {})
+            detail_parts.append(
+                f"YouTube: {st.get('channels', 0)} channels, {st.get('videos', 0)} videos, "
+                f"{st.get('follows', 0)} follows, {st.get('interactions', 0)} video interactions, "
+                f"{st.get('excluded_ads', 0)} ads excluded"
+            )
+        if "news" in selected_phase2:
+            st = category_counts.get("news", {})
+            detail_parts.append(
+                f"News: {st.get('resources', 0)} stories, {st.get('topics', 0)} topic(s), "
+                f"{st.get('about_links', 0)} ABOUT links"
+            )
+        if "search" in selected_phase3:
+            st = category_counts.get("search", {})
+            detail_parts.append(f"Search: {st.get('queries', 0)} query resources")
+        if "chrome" in selected_phase3:
+            st = category_counts.get("chrome", {})
+            detail_parts.append(
+                f"Chrome: {st.get('bookmarks', 0)} bookmarks, {st.get('history_urls', 0)} history URLs, "
+                f"{st.get('visits', 0)} visits, {st.get('interactions', 0)} interactions"
+            )
+        if "maps" in selected_phase4:
+            st = category_counts.get("maps", {})
+            detail_parts.append(
+                f"Maps: {st.get('places', 0)} places, {st.get('saved_links', 0)} SAVED links"
+            )
+        phases_present = sorted({
+            takeout_import.CATEGORY_PHASES.get(key)
+            for key in selected
+            if takeout_import.CATEGORY_PHASES.get(key)
+        })
+        if len(phases_present) == 1:
+            phase_label = f"Phase {phases_present[0]}"
+        elif phases_present:
+            phase_label = "Phases " + "-".join(str(phase) for phase in phases_present)
+        else:
+            phase_label = "Import"
         status = (
-            f"Imported Google Takeout Phase 1: {new_nodes} new nodes, {new_relationships} new relationships"
+            f"Imported Google Takeout {phase_label}: {new_nodes} new nodes, {new_relationships} new relationships"
         )
         if duplicates_skipped:
             status += f", {duplicates_skipped} duplicates skipped"
         if detail_parts:
             status += " (" + "; ".join(detail_parts) + ")"
         if ontology_updated:
-            status += "; added Resource.type choice 'book' to the ontology"
+            status += "; approved ontology additions were added and saved"
         if skipped_later:
             status += "; skipped later-phase categories: " + ", ".join(
                 takeout_import.CATEGORY_LABELS[key] for key in skipped_later
             )
-        if person_id is None and any(key in selected for key in ("keep", "saved")):
+        if person_id is None and any(key in selected for key in ("keep", "saved", "youtube", "chrome", "maps")):
             status += "; no Person node found, so Person relationships were skipped"
         if warnings:
             status += "; warnings: " + "; ".join(warnings)
@@ -3239,6 +3790,7 @@ class DataTab(ttk.Frame):
         self.expanded_node_ids.clear()
         self.shown_node_ids.clear()
         self.extra_shown_relationships.clear()
+        self._extra_shown_rel_ids.clear()
 
     def load_from_database(self):
         db_file = self.database_file()

@@ -246,6 +246,7 @@
             "article",
             "folder",
             "youTubeVideo",
+            "channel",
             "website",
             "browserHistory",
             "webpage",
@@ -253,7 +254,8 @@
             "service",
             "notes",
             "book",
-            "chat"
+            "chat",
+            "searchQuery"
           ]
         },
         {
@@ -416,6 +418,65 @@
         {
           "name": "dateTimeAdded",
           "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Place",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "address",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "category",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "url",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "lastVisited",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "visitCount",
+          "type": "int",
           "required": false,
           "low": null,
           "high": null,
@@ -827,7 +888,9 @@
           "choices": [
             "visit",
             "modified",
-            "bookmarked"
+            "bookmarked",
+            "watched",
+            "liked"
           ]
         }
       ]
@@ -861,6 +924,80 @@
           ]
         }
       ]
+    },
+    {
+      "name": "FOLLOWS",
+      "source": "Person",
+      "target": "Resource",
+      "properties": [
+        {
+          "name": "watchCount",
+          "type": "int",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "lastWatched",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "likedCount",
+          "type": "int",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "VISITED",
+      "source": "Person",
+      "target": "Place",
+      "properties": [
+        {
+          "name": "count",
+          "type": "int",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "first",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "last",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "SAVED",
+      "source": "Person",
+      "target": "Place",
+      "properties": []
     }
   ]
 }
