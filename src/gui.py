@@ -21,13 +21,17 @@ from ontology import (
     PropertyDef,
     RelationshipType,
     convert_value,
+    load_ontology,
     node_identity,
     range_error,
     choice_error,
+    save_ontology,
     value_matches,
 )
 from storage import load_graph, load_persons, save_graph
 from notes_import import collect_note_files, merge_note_files
+import account_bridge
+import account_import
 import generate_topics
 import takeout_import
 
@@ -107,6 +111,105 @@ def record_generation_feedback(proposal, keys, outcome):
         save_settings(SETTINGS_FILE, {"generation_feedback": feedback})
     except OSError:
         pass
+
+
+def normalize_rejected_suggestions(raw):
+    """Return stored rejected suggestions as sorted, deduplicated dict entries."""
+    entries = []
+    seen_keys = set()
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                key = item.get("key")
+                if not isinstance(key, str) or not key.strip():
+                    key = generate_topics.suggestion_identity(item.get("kind"), item.get("name"))
+                if not key or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                entries.append({
+                    "key": key,
+                    "kind": str(item.get("kind") or ""),
+                    "name": str(item.get("name") or ""),
+                })
+            elif isinstance(item, str) and item.strip() and item.strip() not in seen_keys:
+                seen_keys.add(item.strip())
+                entries.append({"key": item.strip(), "kind": "", "name": ""})
+    elif isinstance(raw, dict):
+        for key, value in raw.items():
+            if value and isinstance(key, str) and key.strip() and key.strip() not in seen_keys:
+                seen_keys.add(key.strip())
+                entries.append({"key": key.strip(), "kind": "", "name": ""})
+    entries.sort(key=lambda item: item["key"])
+    return entries
+
+
+def load_rejected_suggestions(path=None):
+    """Read normalized rejected suggestions from settings.json."""
+    settings_path = SETTINGS_FILE if path is None else Path(path)
+    return normalize_rejected_suggestions(load_settings(settings_path).get("rejected_suggestions"))
+
+
+def save_rejected_suggestions(entries, path=None):
+    """Write normalized rejected suggestions while preserving other settings."""
+    settings_path = SETTINGS_FILE if path is None else Path(path)
+    save_settings(settings_path, {
+        "rejected_suggestions": normalize_rejected_suggestions(entries),
+    })
+
+
+def remove_rejected_suggestions(keys, path=None):
+    """Allow the given suggestion keys again. Returns the number removed."""
+    wanted = {str(key).strip() for key in keys if str(key).strip()}
+    if not wanted:
+        return 0
+    settings_path = SETTINGS_FILE if path is None else Path(path)
+    entries = load_rejected_suggestions(settings_path)
+    kept = [entry for entry in entries if entry["key"] not in wanted]
+    removed = len(entries) - len(kept)
+    if removed:
+        save_rejected_suggestions(kept, settings_path)
+    return removed
+
+
+def clear_rejected_suggestions(path=None):
+    """Allow every rejected suggestion again. Returns the number removed."""
+    settings_path = SETTINGS_FILE if path is None else Path(path)
+    entries = load_rejected_suggestions(settings_path)
+    if entries:
+        save_rejected_suggestions([], settings_path)
+    return len(entries)
+
+
+def record_rejected_suggestion(entry):
+    """Persist an explicitly removed Topic/Genre/Related Topic suggestion."""
+    identity = generate_topics.suggestion_identity_for_entry(entry)
+    if not identity:
+        return
+    entries = load_rejected_suggestions()
+    if any(item["key"] == identity for item in entries):
+        return
+    entries.append({
+        "key": identity,
+        "kind": str(entry.get("kind") or ""),
+        "name": str(entry.get("name") or ""),
+    })
+    try:
+        save_rejected_suggestions(entries)
+    except OSError:
+        pass
+
+
+def account_migration_text(migrated):
+    """User-facing note for migrated legacy account-import nodes/links."""
+    nodes_migrated = int((migrated or {}).get("nodesMigrated") or 0)
+    relationships_migrated = int((migrated or {}).get("relationshipsMigrated") or 0)
+    if not nodes_migrated and not relationships_migrated:
+        return ""
+    return (
+        f"Migrated {nodes_migrated} imported product node(s) to Item and "
+        f"{relationships_migrated} purchase link(s) to PURCHASED. "
+        "Use Save changes to database to keep the migration."
+    )
 
 
 def owner_key(owner):
@@ -318,37 +421,11 @@ def from_text(text):
 
 
 def load_file(path):
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-
-    def prop_def(p):
-        fields = dict(p)
-        fields["choices"] = tuple(fields.get("choices", ()))
-        return PropertyDef(**fields)
-
-    node_types = tuple(
-        NodeType(n["name"], tuple(prop_def(p) for p in n["properties"])) for n in data["nodes"]
-    )
-    relationship_types = tuple(
-        RelationshipType(r["name"], r["source"], r["target"], tuple(prop_def(p) for p in r.get("properties", [])))
-        for r in data["relationships"]
-    )
-    return Ontology(node_types, relationship_types)
+    return load_ontology(path)
 
 
 def save_file(ontology, path):
-    nodes = [{"name": nt.name, "properties": [vars(p) for p in nt.properties]} for nt in ontology.node_types]
-    relationships = [
-        {
-            "name": rt.name,
-            "source": rt.source,
-            "target": rt.target,
-            "properties": [vars(p) for p in rt.properties],
-        }
-        for rt in ontology.relationship_types
-    ]
-    content = json.dumps({"nodes": nodes, "relationships": relationships}, indent=2)
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(content, encoding="utf-8")
+    save_ontology(ontology, path)
 
 
 def parse_value(text, prop):
@@ -1443,6 +1520,7 @@ class GenerationPreviewDialog(tk.Toplevel):
         entry = self.proposal.suggestions[selection[0]]
         if not generate_topics.remove_suggestion(self.proposal, entry["key"]):
             return
+        record_rejected_suggestion(entry)
         self._record_feedback([entry["key"]], "removed")
         self.refresh_view()
         if self.proposal.suggestions:
@@ -1484,6 +1562,569 @@ class GenerationPreviewDialog(tk.Toplevel):
         self.destroy()
 
 
+ACCOUNT_KIND_LABELS = {
+    "video": "Video",
+    "movie": "Film",
+    "series": "Series",
+    "episode": "Episode",
+    "product": "Product",
+    "productList": "Product list",
+}
+
+
+def _account_preview_text(value, limit=90):
+    text = str("" if value is None else value).replace("\r", " ").replace("\n", " ").strip()
+    if len(text) > limit:
+        return text[:limit - 1] + "…"
+    return text
+
+
+def _account_props_diff(before, after, limit=4):
+    parts = []
+    for name in sorted(set(before) | set(after)):
+        if before.get(name) == after.get(name):
+            continue
+        old = _account_preview_text(before.get(name), 70) or "—"
+        new = _account_preview_text(after.get(name), 70) or "—"
+        parts.append(f"{name}: {old} → {new}")
+    if len(parts) > limit:
+        parts = parts[:limit] + [f"… {len(parts) - limit} more changed field(s)"]
+    return "; ".join(parts)
+
+
+def account_batch_label(batch):
+    """Short one-line label for a pending account-import batch selector."""
+    flow_parts = []
+    for flow in batch.get("flows", []):
+        label = account_import.FLOW_LABELS.get(flow.get("flow"), flow.get("flow") or "Flow")
+        flow_parts.append(f"{label} ({flow.get('status', 'unknown')})")
+    collected = str(batch.get("collectedAt") or "").replace("T", " ")[:16]
+    profile = str((batch.get("context") or {}).get("profile") or "").strip()
+    parts = []
+    if collected:
+        parts.append(collected)
+    parts.append("; ".join(flow_parts) or "Collected data")
+    if profile:
+        parts.append(f'profile "{profile}"')
+    return " — ".join(parts)
+
+
+def account_coverage_text(batch):
+    """Human-readable coverage report for a validated account-import batch."""
+    lines = []
+    profile = str((batch.get("context") or {}).get("profile") or "").strip()
+    header = f"Collected {str(batch.get('collectedAt') or 'at an unknown time').replace('T', ' ')}"
+    if profile:
+        header += f' for profile "{profile}"'
+    header += f" (source: {batch.get('source', 'unknown')})."
+    lines.append(header)
+    for flow in batch.get("flows", []):
+        label = account_import.FLOW_LABELS.get(flow.get("flow"), flow.get("flow") or "Flow")
+        line = f"{label}: {flow.get('status', 'unknown')}"
+        date_range = flow.get("dateRange")
+        if date_range:
+            line += f" · {date_range.get('first')} to {date_range.get('last')}"
+        lines.append(line)
+        if flow.get("stopReason"):
+            lines.append(f"  Stopped: {flow['stopReason']}")
+        lines.append(
+            f"  Records in batch: {len(flow.get('resources') or [])} resources, "
+            f"{len(flow.get('interactions') or [])} interactions, "
+            f"{len(flow.get('memberships') or [])} list memberships."
+        )
+        for warning in flow.get("warnings") or []:
+            lines.append(f"  Warning: {warning}")
+    return "\n".join(lines)
+
+
+def account_plan_preview(plan, nodes, limit=200):
+    """Return (sample_rows, total_change_count) for the review dialog."""
+    names = {}
+    for node in nodes:
+        if "Resource" not in node.get("labels", ()):
+            continue
+        props = node.get("props") or {}
+        key = props.get("sourceId")
+        if isinstance(key, str) and key:
+            names[key] = props.get("name") or key
+    for change in plan["nodes"]["add"]:
+        names[change["key"]] = change["props"].get("name") or change["key"]
+    for change in plan["nodes"]["update"]:
+        names[change["key"]] = change["after"].get("name") or names.get(change["key"], change["key"])
+    nodes_by_id = {node.get("id"): node for node in nodes}
+    for change in plan["nodes"]["unchanged"]:
+        if change["key"] in names:
+            continue
+        node = nodes_by_id.get(change.get("id")) or {}
+        props = node.get("props") or {}
+        names[change["key"]] = props.get("name") or change["key"]
+
+    def name_of(key):
+        return names.get(key, key or "—")
+
+    rows = []
+    total = 0
+
+    def add(action, kind, item, details):
+        nonlocal total
+        total += 1
+        if len(rows) < limit:
+            rows.append((action, kind, _account_preview_text(item, 120), _account_preview_text(details, 380)))
+
+    for change in plan["nodes"]["add"]:
+        props = change["props"]
+        labels = change.get("labels") or ()
+        details = change["key"]
+        if "Item" in labels:
+            kind = "Item"
+            if props.get("type"):
+                details += f" · Type: {props['type']}"
+            if props.get("categories"):
+                details += " · Categories: " + ", ".join(
+                    str(category) for category in props["categories"]
+                )
+        else:
+            kind = ACCOUNT_KIND_LABELS.get(props.get("type"), "Resource")
+            if props.get("genres"):
+                details += " · Genres: " + ", ".join(str(genre) for genre in props["genres"])
+        if props.get("url"):
+            details += f" · {props['url']}"
+        add("New", kind, props.get("name") or change["key"], details)
+    for change in plan["nodes"]["update"]:
+        props = change["after"]
+        labels = change.get("labels") or ()
+        kind = "Item" if "Item" in labels else ACCOUNT_KIND_LABELS.get(props.get("type"), "Resource")
+        add("Update", kind, props.get("name") or change["key"], _account_props_diff(change["before"], change["after"]))
+
+    def relationship_row(action, change):
+        rel_type = change["type"]
+        before = change.get("before") or {}
+        after = change.get("after") or change.get("props") or {}
+        if rel_type == "INTERACTION":
+            kind = str(after.get("kind") or before.get("kind") or "interaction").capitalize()
+            item = name_of(change.get("target_key"))
+            if action == "New":
+                details = ", ".join(
+                    f"{name}={_account_preview_text(after.get(name), 60)}"
+                    for name in ("count", "first", "last", "date", "rating")
+                    if name in after
+                )
+            else:
+                details = _account_props_diff(before, after)
+            return kind, item, details
+        if rel_type == "PURCHASED":
+            item = name_of(change.get("target_key"))
+            if action == "New":
+                details = ", ".join(
+                    f"{name}={_account_preview_text(after.get(name), 60)}"
+                    for name in ("count", "first", "last")
+                    if name in after
+                )
+            else:
+                details = _account_props_diff(before, after)
+            return "Purchased", item, details
+        if rel_type == "CONTAINS":
+            item = name_of(change.get("target_key"))
+            if action == "New":
+                details = f"List: {name_of(change.get('source_key'))}"
+                extras = ", ".join(
+                    f"{name}={_account_preview_text(after.get(name), 60)}"
+                    for name in ("dateAdded", "quantity") if name in after
+                )
+                if extras:
+                    details += f" · {extras}"
+            else:
+                details = _account_props_diff(before, after)
+            return "List membership", item, details
+        if rel_type == "PART_OF":
+            action_item = name_of(change.get("source_key"))
+            if action == "New":
+                return "Part of", action_item, f"Series: {name_of(change.get('target_key'))}"
+            return "Part of", action_item, _account_props_diff(before, after)
+        return rel_type, name_of(change.get("target_key")), _account_props_diff(before, after)
+
+    for change in plan["relationships"]["add"]:
+        kind, item, details = relationship_row("New", change)
+        add("New", kind, item, details)
+    for change in plan["relationships"]["update"]:
+        kind, item, details = relationship_row("Update", change)
+        add("Update", kind, item, details)
+    return rows, total
+
+
+class AccountImportReviewDialog(tk.Toplevel):
+    """Review and apply batches received from the browser extension."""
+
+    def __init__(self, app, data_tab):
+        super().__init__(app)
+        self.app = app
+        self.data_tab = data_tab
+        self.title("Review collected account data")
+        self.geometry("980x740")
+        self.minsize(780, 580)
+        self.transient(app)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.batches = []
+        self.current_batch = None
+        self.current_plan = None
+        self.persons = []
+        self.ontology_updated = False
+        self.batch_index = 0
+
+        self.batch_var = tk.StringVar(value="")
+        self.person_var = tk.StringVar(value="")
+        self.remove_var = tk.BooleanVar(value=False)
+        self.summary_var = tk.StringVar(value="")
+        self.note_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(
+            value="Review the coverage and preview. Nothing is added to the Data tab until you click Apply."
+        )
+
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        batch_row = ttk.Frame(outer)
+        batch_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(batch_row, text="Waiting batch:").pack(side="left")
+        self.batch_combo = ttk.Combobox(
+            batch_row, textvariable=self.batch_var, state="readonly", width=95,
+        )
+        self.batch_combo.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.batch_combo.bind("<<ComboboxSelected>>", self.on_batch_selected)
+
+        coverage_box = ttk.LabelFrame(outer, text="Coverage", padding=6)
+        coverage_box.pack(fill="x", pady=(4, 4))
+        self.coverage_text = tk.Text(
+            coverage_box, height=7, wrap="word", relief="flat", borderwidth=0,
+            background="#f7f8fa", padx=8, pady=6, font=("Segoe UI", 9),
+        )
+        self.coverage_text.pack(fill="x")
+
+        person_box = ttk.LabelFrame(outer, text="Attach interactions to", padding=6)
+        person_box.pack(fill="x", pady=4)
+        ttk.Label(person_box, text="Person:").pack(side="left")
+        self.person_combo = ttk.Combobox(
+            person_box, textvariable=self.person_var, state="readonly", width=44,
+        )
+        self.person_combo.pack(side="left", padx=(8, 8))
+        self.person_combo.bind("<<ComboboxSelected>>", self.on_person_selected)
+        self.person_hint = ttk.Label(person_box, text="", foreground="#555555")
+        self.person_hint.pack(side="left", fill="x", expand=True)
+
+        preview_box = ttk.LabelFrame(
+            outer, text="Preview — nothing is changed until you click Apply to Data tab", padding=6,
+        )
+        preview_box.pack(fill="both", expand=True, pady=4)
+        ttk.Label(
+            preview_box, textvariable=self.summary_var, wraplength=930, justify="left",
+        ).pack(anchor="w")
+        tree_frame = ttk.Frame(preview_box)
+        tree_frame.pack(fill="both", expand=True, pady=(6, 4))
+        self.preview_tree = ttk.Treeview(
+            tree_frame, columns=("action", "kind", "item", "details"),
+            show="headings", height=13,
+        )
+        for column, title, width in (
+            ("action", "Action", 70), ("kind", "Kind", 120),
+            ("item", "Item", 240), ("details", "Details", 470),
+        ):
+            self.preview_tree.heading(column, text=title)
+            self.preview_tree.column(column, width=width, anchor="w")
+        self.preview_tree.pack(side="left", fill="both", expand=True)
+        preview_scroll = ttk.Scrollbar(
+            tree_frame, orient="vertical", command=self.preview_tree.yview,
+        )
+        preview_scroll.pack(side="right", fill="y")
+        self.preview_tree.configure(yscrollcommand=preview_scroll.set)
+        self.preview_tree.tag_configure("new", foreground="#166534")
+        self.preview_tree.tag_configure("update", foreground="#92400e")
+        ttk.Label(
+            preview_box, textvariable=self.note_var, wraplength=930, justify="left",
+            foreground="#555555",
+        ).pack(anchor="w")
+
+        self.remove_check = ttk.Checkbutton(
+            outer, variable=self.remove_var, command=self.update_preview,
+            text="Also remove products no longer present in the imported list(s)",
+        )
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=(6, 0))
+        self.apply_button = ttk.Button(
+            actions, text="Apply to Data tab", command=self.apply_selected,
+        )
+        self.apply_button.pack(side="left")
+        ttk.Button(actions, text="Close", command=self.close).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            outer, textvariable=self.status_var, anchor="w", wraplength=930, justify="left",
+        ).pack(fill="x", pady=(8, 0))
+
+        self.ontology_updated = self.data_tab.ensure_account_import_ontology()
+        self.refresh_batch_list()
+
+    # ------------------------------------------------------------------
+
+    def close(self):
+        self.destroy()
+
+    def _set_coverage_text(self, text):
+        self.coverage_text.configure(state="normal")
+        self.coverage_text.delete("1.0", "end")
+        self.coverage_text.insert("1.0", text)
+        self.coverage_text.configure(state="disabled")
+
+    def refresh_batch_list(self, select_batch_id=None):
+        bridge = getattr(self.app, "account_bridge", None)
+        self.batches = bridge.pending_batches() if bridge is not None else []
+        if not self.batches:
+            self.current_batch = None
+            self.current_plan = None
+            labels = ["No collected batches are waiting."]
+            self.batch_combo.configure(values=labels, state="disabled")
+            self.batch_var.set(labels[0])
+            self._set_coverage_text(
+                "No collected batches are waiting. Start the browser extension runner, or use "
+                "Settings → Import batch file... to load a saved batch."
+            )
+            self.preview_tree.delete(*self.preview_tree.get_children())
+            self.summary_var.set("No collected batches are waiting.")
+            self.note_var.set("")
+            self.person_combo.configure(values=[], state="disabled")
+            self.person_var.set("")
+            self.person_hint.configure(text="")
+            self.remove_check.pack_forget()
+            self.remove_var.set(False)
+            self.apply_button.configure(state="disabled")
+            return
+
+        labels = [account_batch_label(entry["batch"]) for entry in self.batches]
+        self.batch_combo.configure(values=labels, state="readonly")
+        index = 0
+        if select_batch_id is not None:
+            for position, entry in enumerate(self.batches):
+                if entry["batch"]["batchId"] == select_batch_id:
+                    index = position
+                    break
+        self.batch_index = index
+        self.batch_combo.current(index)
+        self.refresh_current_batch()
+
+    def on_batch_selected(self, event=None):
+        index = self.batch_combo.current()
+        if not 0 <= index < len(self.batches):
+            return
+        self.batch_index = index
+        self.remove_var.set(False)
+        self.refresh_current_batch()
+
+    def refresh_current_batch(self):
+        if not self.batches:
+            return
+        self.current_batch = self.batches[self.batch_index]["batch"]
+        self.remove_var.set(False)
+        self._set_coverage_text(account_coverage_text(self.current_batch))
+        self.refresh_person_choices()
+        self.update_preview()
+
+    def refresh_person_choices(self):
+        self.persons = [
+            node for node in self.data_tab.nodes if "Person" in node.get("labels", ())
+        ]
+        values = [self.data_tab.node_title(node) for node in self.persons]
+        self.person_combo.configure(values=values, state="readonly" if values else "disabled")
+        if not values:
+            self.person_combo.set("")
+            return
+        default_index = 0
+        owner = getattr(self.app, "owner", None) or {}
+        if owner.get("type") == "person":
+            for index, node in enumerate(self.persons):
+                if node.get("props", {}).get("name") == owner.get("name"):
+                    default_index = index
+                    break
+        self.person_combo.current(default_index)
+        self.person_var.set(values[default_index])
+
+    def selected_person_id(self):
+        index = self.person_combo.current()
+        if 0 <= index < len(self.persons):
+            return self.persons[index]["id"]
+        return None
+
+    @staticmethod
+    def batch_needs_person(batch):
+        return any(flow.get("interactions") for flow in batch.get("flows", []))
+
+    def on_person_selected(self, event=None):
+        self.update_preview()
+
+    def update_preview(self):
+        batch = self.current_batch
+        if batch is None:
+            return
+        needs_person = self.batch_needs_person(batch)
+        person_id = self.selected_person_id()
+        if needs_person and person_id is None:
+            self.current_plan = None
+            self.preview_tree.delete(*self.preview_tree.get_children())
+            self.summary_var.set(
+                "This batch contains interactions, but there is no Person in the Data tab to attach them to."
+            )
+            self.note_var.set(
+                "Add the person these records belong to in the Data tab, then open this review again."
+            )
+            self.person_hint.configure(text="No Person nodes are in the Data tab.")
+            self.remove_check.pack_forget()
+            self.apply_button.configure(state="disabled")
+            return
+
+        try:
+            plan = account_import.plan_import(
+                self.data_tab.nodes, self.data_tab.relationships, batch, person_id=person_id,
+            )
+        except ValueError as error:
+            self.current_plan = None
+            self.preview_tree.delete(*self.preview_tree.get_children())
+            self.summary_var.set(f"Cannot preview this batch: {error}")
+            self.note_var.set("Nothing was changed.")
+            self.remove_check.pack_forget()
+            self.apply_button.configure(state="disabled")
+            return
+
+        self.current_plan = plan
+        summary = plan["summary"]
+        parts = [
+            f"Resources: {summary['nodesAdded']} new, {summary['nodesUpdated']} updated, "
+            f"{summary['nodesUnchanged']} unchanged.",
+            f"Relationships: {summary['relationshipsAdded']} new, "
+            f"{summary['relationshipsUpdated']} updated, {summary['relationshipsUnchanged']} unchanged.",
+        ]
+        if needs_person and person_id is not None:
+            parts.append(f"Interactions will belong to {self.person_var.get()}.")
+        if plan.get("warnings"):
+            parts.append("Plan warnings: " + " ".join(plan["warnings"]))
+        self.summary_var.set(" ".join(parts))
+        self.person_hint.configure(
+            text="Interactions use this Person." if needs_person else "No interactions in this batch."
+        )
+
+        rows, total = account_plan_preview(plan, self.data_tab.nodes, limit=200)
+        self.preview_tree.delete(*self.preview_tree.get_children())
+        for action, kind, item, details in rows:
+            self.preview_tree.insert(
+                "", "end", values=(action, kind, item, details),
+                tags=("new" if action == "New" else "update",),
+            )
+        absent = summary["absentMemberships"]
+        if absent:
+            self.remove_check.configure(
+                text=(
+                    f"Also remove {absent} imported product membership(s) no longer present "
+                    "in a complete list snapshot"
+                )
+            )
+            self.remove_check.pack(anchor="w", before=self.apply_button.master)
+        else:
+            self.remove_check.pack_forget()
+
+        notes = []
+        if total == 0:
+            notes.append("This batch has no new or updated records.")
+        elif total > len(rows):
+            notes.append(f"Showing the first {len(rows)} of {total} new/updated records.")
+        else:
+            notes.append(f"{total} new/updated record(s) will be applied.")
+        if absent:
+            notes.append(
+                f"{absent} item(s) are no longer in a complete list snapshot; they are kept unless "
+                "you tick the removal option."
+            )
+        notes.append("Use Save changes to database in the Data tab to keep the changes.")
+        self.note_var.set(" ".join(notes))
+
+        has_changes = (
+            summary["nodesAdded"] + summary["nodesUpdated"]
+            + summary["relationshipsAdded"] + summary["relationshipsUpdated"]
+        ) > 0 or (self.remove_var.get() and absent > 0)
+        self.apply_button.configure(state="normal" if has_changes else "disabled")
+
+    def apply_selected(self):
+        batch = self.current_batch
+        if batch is None:
+            return
+        needs_person = self.batch_needs_person(batch)
+        person_id = self.selected_person_id()
+        if needs_person and person_id is None:
+            self.update_preview()
+            return
+        try:
+            plan = account_import.plan_import(
+                self.data_tab.nodes, self.data_tab.relationships, batch, person_id=person_id,
+            )
+        except ValueError as error:
+            messagebox.showerror("Apply account import", str(error), parent=self)
+            return
+        summary = plan["summary"]
+        remove_absent = bool(self.remove_var.get() and summary["absentMemberships"] > 0)
+        has_changes = (
+            summary["nodesAdded"] + summary["nodesUpdated"]
+            + summary["relationshipsAdded"] + summary["relationshipsUpdated"]
+        ) > 0 or (remove_absent and summary["absentMemberships"] > 0)
+        if not has_changes:
+            self.status_var.set("Nothing to apply: every record in this batch is already in the Data tab.")
+            self.update_preview()
+            return
+
+        batch_id = batch["batchId"]
+        remaining_ids = [
+            entry["batch"]["batchId"] for entry in self.batches
+            if entry["batch"]["batchId"] != batch_id
+        ]
+        node_ids_before, rel_ids_before = self.data_tab.visible_snapshot()
+        try:
+            result = account_import.apply_plan(
+                self.data_tab.nodes, self.data_tab.relationships, self.data_tab.next_id,
+                plan, remove_absent_memberships=remove_absent,
+            )
+        except ValueError as error:
+            messagebox.showerror("Apply account import", str(error), parent=self)
+            return
+
+        self.data_tab.next_id = result["nextId"]
+        self.data_tab.mark_new_items_visible(node_ids_before, rel_ids_before)
+        if self.data_tab.editing is not None or self.data_tab.entries:
+            self.data_tab.cancel_editing()
+        elif self.ontology_updated:
+            self.data_tab.build_form()
+        self.data_tab.refresh_tree()
+        if getattr(self.data_tab, "quick_active", None) is not None:
+            self.data_tab.refresh_quick_suggestions(preserve=False)
+        self.data_tab.mark_generation_data_changed()
+
+        bridge = getattr(self.app, "account_bridge", None)
+        if bridge is not None:
+            bridge.remove_pending(batch_id)
+        self.data_tab.refresh_account_import_label()
+        settings_tab = getattr(self.app, "settings_tab", None)
+        if settings_tab is not None:
+            settings_tab.refresh_bridge_status()
+
+        message = (
+            f"Added account data to the Data tab: {result['nodesAdded']} new resource(s), "
+            f"{result['nodesUpdated']} updated resource(s), {result['relationshipsAdded']} new "
+            f"relationship(s), {result['relationshipsUpdated']} updated relationship(s), "
+            f"{result['membershipsRemoved']} membership(s) removed. "
+            "Use Save changes to database to keep them."
+        )
+        self.data_tab.status.set(message)
+        next_batch_id = None
+        if remaining_ids:
+            next_batch_id = remaining_ids[min(self.batch_index, len(remaining_ids) - 1)]
+        self.refresh_batch_list(select_batch_id=next_batch_id)
+        self.status_var.set(message)
+
+
 class DataTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -1505,6 +2146,7 @@ class DataTab(ttk.Frame):
         self.to_choice = tk.StringVar()
         self.status = tk.StringVar()
         self.saved_data = ([], [])
+        self._load_migration_note = ""
         # Lazy view: only non-Resource nodes are listed at first; clicking a node reveals
         # its relationships and the nodes on the other end. Load full database shows all.
         self.lazy_view = False
@@ -1537,17 +2179,27 @@ class DataTab(ttk.Frame):
         self.recommended_body.pack_propagate(False)
         self.recommended_body.configure(height=140)
         self.import_frame = ttk.LabelFrame(self.recommended_body, text="Import")
+        self.account_import_label = tk.StringVar(
+            value="Review data collected by the browser extension"
+        )
         import_rows = (
-            ("download bookmarks from Firefox and select file", self.import_bookmarks),
+            ("Download bookmarks from Firefox and select file", self.import_bookmarks),
             ("Download browsing history from Edge and select file", self.import_browsing_history),
-            ("import notes, pdfs, text files and word documents", self.open_notes_import),
-            ("import Google Takeout and preview useful data", self.open_takeout_import),
+            ("Import notes, pdfs, text files and word documents", self.open_notes_import),
+            ("Import Google Takeout and preview useful data", self.open_takeout_import),
         )
         for label_text, command in import_rows:
             row = ttk.Frame(self.import_frame)
             row.pack(fill="x", padx=6, pady=2)
             ttk.Label(row, text=label_text).pack(side="left")
             ttk.Button(row, text="Import", command=command).pack(side="left", padx=(8, 0))
+        account_row = ttk.Frame(self.import_frame)
+        account_row.pack(fill="x", padx=6, pady=2)
+        ttk.Label(account_row, textvariable=self.account_import_label).pack(side="left")
+        ttk.Button(account_row, text="Review", command=self.open_account_import_review).pack(
+            side="left", padx=(8, 0)
+        )
+        self.refresh_account_import_label()
 
         self.quick_frame = ttk.LabelFrame(self.recommended_body, text="Add about you (quick add)")
         self.quick_rows = []
@@ -2785,6 +3437,75 @@ class DataTab(ttk.Frame):
             text += " {" + ", ".join(f"{name}={format_value(value)}" for name, value in rel["props"].items()) + "}"
         return text
 
+    def refresh_account_import_label(self, snapshot=None):
+        bridge = getattr(self.app, "account_bridge", None)
+        pending = 0
+        if bridge is not None:
+            snap = snapshot if snapshot is not None else bridge.snapshot()
+            pending = int(snap.get("pendingBatches") or 0)
+        if pending:
+            self.account_import_label.set(
+                f"Review data collected by the browser extension ({pending} waiting)"
+            )
+        else:
+            self.account_import_label.set("Review data collected by the browser extension")
+
+    def ensure_account_import_ontology_file(self):
+        """Add account-import graph fields/relationships to the active ontology if needed."""
+        ontology = self.ontology()
+        upgraded, changed = account_import.ensure_account_import_ontology(ontology)
+        if changed:
+            upgraded.validate()
+            save_file(upgraded, DATA_FILE)
+            self.app.ontology = upgraded
+            editor = getattr(self.app, "editor_tab", None)
+            if editor is not None:
+                editor.show(upgraded)
+                editor.saved_text = editor.editor_text()
+            settings_tab = getattr(self.app, "settings_tab", None)
+            if settings_tab is not None:
+                settings_tab.refresh()
+        return changed
+
+    def migrate_account_import_nodes(self, refresh=True, announce=True):
+        """Migrate legacy imported product nodes and purchase links in memory."""
+        migrated = account_import.migrate_legacy_product_nodes(self.nodes, self.relationships)
+        if migrated["nodesMigrated"] or migrated["relationshipsMigrated"]:
+            if refresh:
+                self.refresh_tree()
+            if announce:
+                self.status.set(account_migration_text(migrated))
+        return migrated
+
+    def ensure_account_import_ontology(self):
+        """Upgrade the ontology and migrate legacy account-import data."""
+        changed = self.ensure_account_import_ontology_file()
+        migrated = self.migrate_account_import_nodes(refresh=True, announce=False)
+        if migrated["nodesMigrated"] or migrated["relationshipsMigrated"]:
+            self.status.set(account_migration_text(migrated))
+            return True
+        return changed
+
+    def open_account_import_review(self):
+        bridge = getattr(self.app, "account_bridge", None)
+        if bridge is None or not bridge.pending_batches():
+            messagebox.showinfo(
+                "Review collected account data",
+                "No collected data is waiting.\n\nStart a flow in the browser extension runner, "
+                "or use Settings → Import batch file... to load a saved batch.",
+                parent=self,
+            )
+            return None
+        existing = getattr(self, "account_import_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.destroy()
+            except tk.TclError:
+                pass
+        self.account_import_dialog = AccountImportReviewDialog(self.app, self)
+        return self.account_import_dialog
+
     def import_browsing_history(self):
         path = filedialog.askopenfilename(
             title="Select Edge browsing history CSV",
@@ -2834,7 +3555,7 @@ class DataTab(ttk.Frame):
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
-        prefix = f"Loaded {db_file.name} into the empty Data tab first. " if loaded_db else ""
+        prefix = self.loaded_database_prefix(db_file, loaded_db)
         person_note = "" if person_id is not None else " No Person node found, so no INTERACTION relationships were created."
         self.status.set(
             f"{prefix}Imported {len(occurrences)} bookmarks ({len(bookmarks_by_url)} unique bookmarked URLs): "
@@ -3982,7 +4703,7 @@ class DataTab(ttk.Frame):
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
-        prefix = f"Loaded {db_file.name} into the empty Data tab first. " if loaded_db else ""
+        prefix = self.loaded_database_prefix(db_file, loaded_db)
         file_word = "file" if len(files) == 1 else "files"
         error_word = "file" if len(errors) == 1 else "files"
         error_note = (
@@ -4087,7 +4808,7 @@ class DataTab(ttk.Frame):
         if self.editing is not None or self.entries:
             self.cancel_editing()
         self.refresh_tree()
-        prefix = f"Loaded {db_file.name} into the empty Data tab first. " if loaded_db else ""
+        prefix = self.loaded_database_prefix(db_file, loaded_db)
         person_note = "" if person_id is not None else " No Person node found, so no INTERACTION relationships were created."
         self.status.set(
             f"{prefix}Imported {len(occurrences)} visits ({len(visits_by_name)} unique resource names): "
@@ -4106,15 +4827,28 @@ class DataTab(ttk.Frame):
             self.status.set(f"Not saved: {error}")
             return
         self.saved_data = copy.deepcopy((self.nodes, self.relationships))
+        self._load_migration_note = ""
         if hasattr(self.app, "set_active_database"):
             self.app.set_active_database(db_file)
         self.status.set(f"Saved {len(self.nodes)} nodes and {len(self.relationships)} relationships to {db_file.name}")
 
+    def loaded_database_prefix(self, db_file, loaded_db):
+        if not loaded_db:
+            return ""
+        prefix = f"Loaded {db_file.name} into the empty Data tab first. "
+        note = getattr(self, "_load_migration_note", "")
+        if note:
+            prefix += note + " "
+        return prefix
+
     def read_database(self, path=None):
+        self.ensure_account_import_ontology_file()
         db_file = Path(path) if path is not None else self.database_file()
         self.nodes, self.relationships = load_graph(db_file, self.ontology())
         self.next_id = max((int(node["id"][1:]) for node in self.nodes), default=0) + 1
         self.saved_data = copy.deepcopy((self.nodes, self.relationships))
+        migrated = self.migrate_account_import_nodes(refresh=False, announce=False)
+        self._load_migration_note = account_migration_text(migrated)
         self.expanded_node_ids.clear()
         self.shown_node_ids.clear()
         self.extra_shown_relationships.clear()
@@ -4148,8 +4882,10 @@ class DataTab(ttk.Frame):
         self.set_lazy_view(False)
         self.cancel_editing()
         self.refresh_tree()
+        note = getattr(self, "_load_migration_note", "")
         self.status.set(
             f"Loaded full database: {len(self.nodes)} nodes and {len(self.relationships)} relationships from {db_file.name}"
+            + (f" {note}" if note else "")
         )
 
     def start_generation(self, scheduled=False):
@@ -4328,6 +5064,12 @@ class SettingsTab(ttk.Frame):
         self.new_person_entries = {}
         self.schedule_var = tk.StringVar(value=getattr(app, "generation_schedule", DEFAULT_GENERATION_SCHEDULE))
         self.schedule_info = tk.StringVar(value="")
+        self.rejected_summary = tk.StringVar(value="")
+        self.rejected_keys = {}
+        self.bridge_status = tk.StringVar(value="")
+        self.bridge_code = tk.StringVar(value="")
+        self.bridge_detail = tk.StringVar(value="")
+        self.bridge_activity = tk.StringVar(value="")
 
         header = ttk.Frame(self)
         header.pack(fill="x", padx=12, pady=(8, 2))
@@ -4357,6 +5099,71 @@ class SettingsTab(ttk.Frame):
         ttk.Label(
             schedule_box, textvariable=self.schedule_info, foreground="#555555"
         ).pack(side="left", padx=(12, 0))
+
+        rejected_box = ttk.LabelFrame(
+            self, text="Rejected topic and genre suggestions", padding=6,
+        )
+        rejected_box.pack(fill="x", padx=12, pady=4)
+        ttk.Label(
+            rejected_box, textvariable=self.rejected_summary, wraplength=930, justify="left",
+        ).pack(anchor="w")
+        rejected_tree_frame = ttk.Frame(rejected_box)
+        rejected_tree_frame.pack(fill="x", pady=(4, 0))
+        self.rejected_tree = ttk.Treeview(
+            rejected_tree_frame, columns=("kind", "name", "key"),
+            show="headings", height=3, selectmode="extended",
+        )
+        for column, title, width in (
+            ("kind", "Kind", 110), ("name", "Suggestion", 330), ("key", "Stored identity", 330),
+        ):
+            self.rejected_tree.heading(column, text=title)
+            self.rejected_tree.column(column, width=width, anchor="w")
+        self.rejected_tree.pack(side="left", fill="x", expand=True)
+        rejected_scroll = ttk.Scrollbar(
+            rejected_tree_frame, orient="vertical", command=self.rejected_tree.yview,
+        )
+        rejected_scroll.pack(side="right", fill="y")
+        self.rejected_tree.configure(yscrollcommand=rejected_scroll.set)
+        rejected_buttons = ttk.Frame(rejected_box)
+        rejected_buttons.pack(fill="x", pady=(4, 0))
+        self.rejected_allow_button = ttk.Button(
+            rejected_buttons, text="Allow selected again",
+            command=self.allow_selected_rejected_suggestions,
+        )
+        self.rejected_allow_button.pack(side="left")
+        self.rejected_clear_button = ttk.Button(
+            rejected_buttons, text="Allow all again",
+            command=self.allow_all_rejected_suggestions,
+        )
+        self.rejected_clear_button.pack(side="left", padx=(6, 0))
+
+        bridge_box = ttk.LabelFrame(self, text="Account import connection (browser extension)", padding=6)
+        bridge_box.pack(fill="x", padx=12, pady=4)
+        ttk.Label(
+            bridge_box, textvariable=self.bridge_status, wraplength=930, justify="left",
+        ).pack(anchor="w")
+        bridge_buttons = ttk.Frame(bridge_box)
+        bridge_buttons.pack(fill="x", pady=(4, 0))
+        self.bridge_pair_button = ttk.Button(
+            bridge_buttons, text="Create pairing code", command=self.create_account_pairing_code,
+        )
+        self.bridge_pair_button.pack(side="left")
+        self.bridge_unpair_button = ttk.Button(
+            bridge_buttons, text="Revoke pairing", command=self.revoke_account_pairing,
+        )
+        self.bridge_unpair_button.pack(side="left", padx=(6, 0))
+        self.bridge_file_button = ttk.Button(
+            bridge_buttons, text="Import batch file...", command=self.import_account_batch_file,
+        )
+        self.bridge_file_button.pack(side="left", padx=(6, 0))
+        ttk.Label(
+            bridge_box, textvariable=self.bridge_code, foreground="#1a4d8f",
+            font=("Segoe UI", 10, "bold"), wraplength=930, justify="left",
+        ).pack(anchor="w", pady=(4, 0))
+        ttk.Label(
+            bridge_box, textvariable=self.bridge_detail, foreground="#555555",
+            wraplength=930, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
 
         existing_box = ttk.LabelFrame(self, text="Set an existing Person as owner (primary user)", padding=6)
         existing_box.pack(fill="x", padx=12, pady=4)
@@ -4695,6 +5502,62 @@ class SettingsTab(ttk.Frame):
         self.status.set(f"Topic generation schedule set to {value}.")
         self.refresh_schedule_info()
 
+    def refresh_rejected_suggestions(self):
+        """Show suggestions that future topic generation runs will skip."""
+        tree = getattr(self, "rejected_tree", None)
+        if tree is None:
+            return
+        entries = load_rejected_suggestions()
+        tree.delete(*tree.get_children())
+        self.rejected_keys = {}
+        for index, entry in enumerate(entries):
+            iid = f"rejected:{index}"
+            kind = entry.get("kind") or "Suggestion"
+            name = entry.get("name") or entry.get("key") or ""
+            self.rejected_keys[iid] = entry["key"]
+            tree.insert("", "end", iid=iid, values=(kind, name, entry["key"]))
+        if entries:
+            noun = "suggestion" if len(entries) == 1 else "suggestions"
+            self.rejected_summary.set(
+                f"{len(entries)} rejected {noun} stored in data/settings.json. Future generation "
+                "runs skip them. Select entries and choose Allow selected again to restore them."
+            )
+        else:
+            self.rejected_summary.set(
+                "No topic, genre or related-topic suggestions have been rejected."
+            )
+        state = "normal" if entries else "disabled"
+        self.rejected_allow_button.configure(state=state)
+        self.rejected_clear_button.configure(state=state)
+
+    def allow_selected_rejected_suggestions(self):
+        tree = getattr(self, "rejected_tree", None)
+        if tree is None:
+            return
+        keys = [self.rejected_keys.get(iid) for iid in tree.selection()]
+        keys = [key for key in keys if key]
+        if not keys:
+            self.status.set("Select one or more rejected suggestions to allow again.")
+            return
+        try:
+            removed = remove_rejected_suggestions(keys)
+        except OSError as error:
+            self.status.set(f"Could not update rejected suggestions: {error}")
+            return
+        self.refresh_rejected_suggestions()
+        noun = "suggestion" if removed == 1 else "suggestions"
+        self.status.set(f"Allowed {removed} rejected {noun} again for future generation runs.")
+
+    def allow_all_rejected_suggestions(self):
+        try:
+            removed = clear_rejected_suggestions()
+        except OSError as error:
+            self.status.set(f"Could not update rejected suggestions: {error}")
+            return
+        self.refresh_rejected_suggestions()
+        noun = "suggestion" if removed == 1 else "suggestions"
+        self.status.set(f"Allowed all {removed} rejected {noun} again for future generation runs.")
+
     def refresh_schedule_info(self):
         settings = load_settings(SETTINGS_FILE)
         schedule = normalize_generation_schedule(
@@ -4715,8 +5578,127 @@ class SettingsTab(ttk.Frame):
     def refresh_active_database_label(self):
         self.active_db_text.set(f"Active database: {getattr(self.app, 'database_path', gui_default_db())}")
 
+    def refresh_bridge_status(self, snapshot=None):
+        """Show the loopback receiver, pairing code/status and waiting batches."""
+        bridge = getattr(self.app, "account_bridge", None)
+        if bridge is None:
+            self.bridge_status.set("Account import receiver is not available.")
+            self.bridge_code.set("")
+            self.bridge_detail.set("")
+            self.bridge_pair_button.configure(state="disabled")
+            self.bridge_unpair_button.configure(state="disabled")
+            self.bridge_file_button.configure(state="disabled")
+            return
+        snap = snapshot if snapshot is not None else bridge.snapshot()
+        if snap.get("listening"):
+            text = f"Receiver: {snap.get('baseUrl')} (this computer only). "
+            if snap.get("paired"):
+                text += f"Paired with {snap.get('client') or 'a browser extension'}."
+            else:
+                text += "Not paired."
+        else:
+            text = "Receiver not running"
+            text += f": {snap['error']}" if snap.get("error") else "."
+        if snap.get("warning"):
+            text += " " + snap["warning"]
+        self.bridge_status.set(text)
+
+        if snap.get("pairingCode"):
+            line = f"Pairing code: {snap['pairingCode']}  (single use)"
+            expires = snap.get("pairingExpiresAt")
+            if expires:
+                try:
+                    local_expiry = datetime.fromisoformat(expires).astimezone()
+                    line += f", valid until {local_expiry.strftime('%H:%M')}"
+                except (TypeError, ValueError):
+                    pass
+            line += f"; {snap.get('pairingAttemptsRemaining', 0)} attempts left."
+            self.bridge_code.set(line)
+        else:
+            self.bridge_code.set("")
+
+        pending = int(snap.get("pendingBatches") or 0)
+        detail = (
+            f"Batches waiting for import review: {pending}."
+            if pending else "No batches waiting for import review."
+        )
+        activity = self.bridge_activity.get().strip()
+        if activity:
+            detail += " " + activity
+        self.bridge_detail.set(detail)
+        self.bridge_pair_button.configure(state="normal" if snap.get("listening") else "disabled")
+        self.bridge_unpair_button.configure(state="normal" if snap.get("paired") else "disabled")
+        self.bridge_file_button.configure(state="normal")
+
+    def create_account_pairing_code(self):
+        bridge = getattr(self.app, "account_bridge", None)
+        if bridge is None:
+            return
+        try:
+            bridge.create_pairing_code()
+        except (RuntimeError, OSError) as error:
+            self.bridge_activity.set(f"Could not create a pairing code: {error}")
+        else:
+            self.bridge_activity.set(
+                "Pairing code created. Enter it in the extension; successful pairing replaces "
+                "any existing pairing."
+            )
+        self.refresh_bridge_status()
+
+    def revoke_account_pairing(self):
+        bridge = getattr(self.app, "account_bridge", None)
+        if bridge is None:
+            return
+        snapshot = bridge.snapshot()
+        if not snapshot.get("paired"):
+            self.bridge_activity.set("There is no paired browser to revoke.")
+            self.refresh_bridge_status(snapshot)
+            return
+        client = snapshot.get("client") or "the browser extension"
+        if not messagebox.askyesno(
+            "Revoke pairing",
+            f"Revoke the account-import pairing for {client}?\n"
+            "The extension will have to be paired again before it can send batches.",
+            parent=self,
+        ):
+            return
+        try:
+            bridge.unpair()
+        except OSError as error:
+            self.bridge_activity.set(f"Could not revoke pairing: {error}")
+        else:
+            self.bridge_activity.set("Pairing revoked. The extension must be paired again.")
+        self.refresh_bridge_status()
+
+    def import_account_batch_file(self):
+        bridge = getattr(self.app, "account_bridge", None)
+        if bridge is None:
+            return
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Select account import batch file (usually in Downloads)",
+            filetypes=[("Account import batch (JSON)", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        name = Path(path).name
+        try:
+            result = bridge.load_batch_file(path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror(
+                "Import account batch file", f"Could not load {name}:\n{error}", parent=self,
+            )
+            self.bridge_activity.set(f"Could not load {name}.")
+        else:
+            if result.get("duplicate"):
+                self.bridge_activity.set(f"{name} was already received; it was not added again.")
+            else:
+                self.bridge_activity.set(f"Received {name}; it is waiting for import review.")
+        self.refresh_bridge_status()
+
     def refresh(self):
         self.refresh_schedule_info()
+        self.refresh_rejected_suggestions()
         try:
             current_props = self.app.ontology.node_type("Person").properties
         except KeyError:
@@ -4755,6 +5737,7 @@ class SettingsTab(ttk.Frame):
             self.current_owner_text.set("Current owner: App (default)")
             if previous not in self.existing_map:
                 self.existing_var.set(values[0] if values else "")
+        self.refresh_bridge_status()
 
 
 def gui_default_db():
@@ -4785,6 +5768,15 @@ class App(tk.Tk):
                 pass
         self.generation_schedule_timer = None
         self.database_path = self.resolve_initial_database()
+        self.account_bridge = account_bridge.AccountBridge(DATA_DIR / "account_bridge.json")
+        try:
+            self.account_bridge.start()
+        except OSError:
+            # The Settings tab shows the receiver error and the file fallback
+            # remains usable. A busy port must not stop the rest of the app.
+            pass
+        self.account_bridge_timer = None
+        self.account_bridge_revision = None
         self.active_db_var = tk.StringVar(value=f"Active database: {self.database_path}")
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
@@ -4798,6 +5790,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.load_startup_database()
         self.after(3000, self._generation_schedule_tick)
+        self.account_bridge_timer = self.after(800, self._account_bridge_tick)
 
     def owner_database(self, owner=None):
         """Return the assigned database Path for an owner (default: current owner), or None."""
@@ -4856,6 +5849,7 @@ class App(tk.Tk):
         if path.is_dir():
             messagebox.showerror("Load database", f"{path} is a folder, not a database file.")
             return False
+        dt.ensure_account_import_ontology_file()
         if path.exists():
             try:
                 nodes, relationships = load_graph(path, dt.ontology())
@@ -4882,6 +5876,8 @@ class App(tk.Tk):
         dt.relationships = relationships
         dt.next_id = next_id
         dt.saved_data = copy.deepcopy((nodes, relationships))
+        migrated = dt.migrate_account_import_nodes(refresh=False, announce=False)
+        dt._load_migration_note = account_migration_text(migrated)
         dt.filter_label = None
         dt.filter_var.set("All")
         dt.selected_labels = []
@@ -4891,7 +5887,11 @@ class App(tk.Tk):
         if getattr(dt, "quick_active", None) is not None:
             dt.refresh_quick_suggestions(preserve=False)
         self.set_active_database(path)
-        dt.status.set(f"Loaded {len(nodes)} nodes and {len(relationships)} relationships from {path}")
+        migration_note = f" {dt._load_migration_note}" if dt._load_migration_note else ""
+        dt.status.set(
+            f"Loaded {len(nodes)} nodes and {len(relationships)} relationships from {path}"
+            + migration_note
+        )
         if getattr(self, "settings_tab", None) is not None:
             self.settings_tab.refresh_active_database_label()
         return True
@@ -4904,10 +5904,12 @@ class App(tk.Tk):
         dt = self.data_tab
         if db_file.exists():
             shown_nodes = sum(1 for iid in dt.tree.get_children() if str(iid).startswith("node:"))
+            migration_note = getattr(dt, "_load_migration_note", "")
             dt.status.set(
                 f"Automatically loaded {len(dt.nodes)} nodes and {len(dt.relationships)} relationships from {db_file}. "
                 f"Showing {shown_nodes} nodes — click a node to show its relationships and linked resources, "
                 "or use 'Load full database' for everything."
+                + (f" {migration_note}" if migration_note else "")
             )
         else:
             dt.status.set(
@@ -4981,6 +5983,31 @@ class App(tk.Tk):
             return
         dt.start_generation(scheduled=True)
 
+    def _account_bridge_tick(self):
+        """Refresh the Settings display after pairing, batch delivery or expiry.
+
+        The HTTP receiver runs on a background thread, so Tk is only touched here
+        on the main thread.
+        """
+        self.account_bridge_timer = None
+        snapshot = self.account_bridge.snapshot()
+        if snapshot["revision"] != self.account_bridge_revision:
+            self.account_bridge_revision = snapshot["revision"]
+            try:
+                self.settings_tab.refresh_bridge_status(snapshot)
+            except tk.TclError:
+                pass
+            data_tab = getattr(self, "data_tab", None)
+            if data_tab is not None:
+                try:
+                    data_tab.refresh_account_import_label(snapshot)
+                except tk.TclError:
+                    pass
+        try:
+            self.account_bridge_timer = self.after(1000, self._account_bridge_tick)
+        except tk.TclError:
+            self.account_bridge_timer = None
+
     def on_tab_change(self, event=None):
         selected = self.notebook.select()
         if selected == str(self.data_tab):
@@ -4995,6 +6022,12 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
             self.generation_schedule_timer = None
+        if self.account_bridge_timer:
+            try:
+                self.after_cancel(self.account_bridge_timer)
+            except tk.TclError:
+                pass
+            self.account_bridge_timer = None
         unsaved = []
         if self.editor_tab.has_unsaved_changes():
             unsaved.append("the Ontology tab (not saved to ontology.json)")
@@ -5005,6 +6038,10 @@ class App(tk.Tk):
             "Unsaved changes in " + " and ".join(unsaved) + ".\nClose anyway and lose them?",
         ):
             return
+        try:
+            self.account_bridge.stop()
+        except OSError:
+            pass
         self.destroy()
 
 

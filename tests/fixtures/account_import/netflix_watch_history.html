@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- Sanitized structural fixture: Netflix Watched tab. All values are synthetic. -->
+<html lang="en">
+<head><meta charset="utf-8"><title>Watch history and ratings - Netflix (fixture)</title></head>
+<body>
+<main data-uia="viewing-activity-page+page">
+  <div data-uia="viewing-activity-page+tabbed-layout+tabs" role="tablist">
+    <button role="tab" aria-selected="true" data-uia="viewing-activity-page+tab+watched">Watched</button>
+    <button role="tab" aria-selected="false" data-uia="viewing-activity-page+tab+rated">Rated</button>
+  </div>
+
+  <div data-uia="viewing-activity-page+list-item">
+    <div data-uia="viewing-activity-page+list-item+action-list">
+      <div>
+        <span data-uia="viewing-activity-page+list-item+description">01/01/26 Synthetic Movie</span>
+        <a data-uia="viewing-activity-page+list-item+description+title-link"
+           href="https://www.netflix.com/title/80000001">Synthetic Movie</a>
+      </div>
+      <div role="group">
+        <button type="button" aria-label="Report problem" data-uia="viewing-activity-page+list-item+report-problem-btn"></button>
+        <button type="button" aria-label="Hide series" data-uia="viewing-activity-page+list-item+hide-series-btn"></button>
+      </div>
+    </div>
+  </div>
+
+  <div data-uia="viewing-activity-page+list-item">
+    <div data-uia="viewing-activity-page+list-item+action-list">
+      <div>
+        <span data-uia="viewing-activity-page+list-item+description">31/12/25 Synthetic Series: Season 1: &quot;Synthetic Episode&quot;</span>
+        <a data-uia="viewing-activity-page+list-item+description+title-link"
+           href="https://www.netflix.com/title/80000002">Synthetic Series: Season 1: &quot;Synthetic Episode&quot;</a>
+      </div>
+      <div role="group">
+        <button type="button" aria-label="Report problem" data-uia="viewing-activity-page+list-item+report-problem-btn"></button>
+        <button type="button" aria-label="Hide series" data-uia="viewing-activity-page+list-item+hide-series-btn"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- A third row and further pages were loaded live with Show more; omitted here. -->
+
+  <button type="button" data-uia="viewing-activity-page+show-more-btn">Show more</button>
+  <button type="button" data-uia="viewing-activity-page+clear-all-btn">Clear all</button>
+  <button type="button" data-uia="viewing-activity-page+download-all-btn"
+          data-cl-view="viewingActivity" data-cl-command="StartDownloadCommand">Download all</button>
+</main>
+</body>
+</html>

@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Netflix fixture - ratings</title>
+  <style>
+    .chip {
+      display: inline-block;
+      width: 16px;
+      height: 16px;
+      background-color: transparent;
+      color: rgb(0, 0, 0);
+    }
+    .chip.selected {
+      background-color: rgb(0, 0, 0);
+      color: rgb(255, 255, 255);
+    }
+  </style>
+</head>
+<body>
+  <main data-uia="rating-history-page+page">
+    <h1>Watch History and Ratings</h1>
+    <div data-uia="rating-history-page+tabbed-layout+tabs" role="tablist">
+      <button type="button" role="tab" aria-selected="false" data-uia="rating-history-page+tab+watched">Watched</button>
+      <button type="button" role="tab" aria-selected="true" data-uia="rating-history-page+tab+rated">Rated</button>
+    </div>
+    <div id="rating-rows"></div>
+    <button type="button" data-uia="rating-history-page+show-more-btn" id="show-more" hidden>Show more</button>
+  </main>
+  <script>
+    const pages = [
+      [
+        { id: "81000001", title: "Synthetic Film One", date: "02/01/27", rating: "twoThumbsUp" },
+        { id: "81000002", title: 'Synthetic Series: Season 1: "Synthetic Episode One"', date: "28/12/26", rating: "thumbsUp" },
+        { id: "81000007", title: "Synthetic Film Five", date: "15/12/26", rating: "thumbsDown" }
+      ],
+      [
+        { id: "81000003", title: "Synthetic Film Two", date: "20/11/26", rating: "thumbsDown" },
+        { id: "81000004", title: "Synthetic Film Three", date: "01/11/26", rating: "thumbsUp" }
+      ],
+      [
+        { id: "81000006", title: "Synthetic Film Four", date: "02/02/25", rating: "twoThumbsUp" }
+      ]
+    ];
+    const ratingButtons = [
+      { rating: "thumbsDown", uia: "thumbs-down-btn", label: "Thumbs down rating" },
+      { rating: "thumbsUp", uia: "thumbs-up-btn", label: "Thumbs up rating" },
+      { rating: "twoThumbsUp", uia: "thumbs-way-up-btn", label: "Thumbs up two rating" }
+    ];
+    let pageIndex = 0;
+    const rows = document.getElementById("rating-rows");
+    const moreButton = document.getElementById("show-more");
+
+    function appendPage() {
+      const events = pages[pageIndex] || [];
+      for (const event of events) {
+        const row = document.createElement("div");
+        row.setAttribute("data-uia", "rating-history-page+list-item");
+
+        const description = document.createElement("span");
+        description.setAttribute("data-uia", "rating-history-page+list-item+description");
+        // Match the real page: the date and title are adjacent in textContent.
+        description.textContent = `${event.date}${event.title}`;
+
+        const link = document.createElement("a");
+        link.setAttribute("data-uia", "rating-history-page+list-item+description+title-link");
+        link.href = `https://www.netflix.com/title/${event.id}`;
+        link.textContent = event.title;
+
+        const group = document.createElement("div");
+        group.setAttribute("role", "group");
+        for (const button of ratingButtons) {
+          const element = document.createElement("button");
+          element.type = "button";
+          element.setAttribute("aria-label", button.label);
+          element.setAttribute("data-uia", `rating-history-page+list-item+${button.uia}`);
+          const wrapper = document.createElement("div");
+          wrapper.setAttribute("aria-hidden", "true");
+          wrapper.setAttribute(
+            "data-uia",
+            `rating-history-page+list-item+${button.uia}+icon-wrapper`,
+          );
+          const chip = document.createElement("span");
+          chip.className = event.rating === button.rating ? "chip selected" : "chip";
+          wrapper.append(chip);
+          element.append(wrapper);
+          group.append(element);
+        }
+        row.append(description, link, group);
+        rows.append(row);
+      }
+      pageIndex += 1;
+      if (pageIndex >= pages.length) moreButton.remove();
+    }
+
+    moreButton.addEventListener("click", () => window.setTimeout(appendPage, 350));
+    // Mimic Netflix's asynchronous rendering: the page shell exists before
+    // the rating rows and Show more control arrive.
+    window.setTimeout(() => {
+      moreButton.hidden = false;
+      appendPage();
+    }, 450);
+  </script>
+</body>
+</html>

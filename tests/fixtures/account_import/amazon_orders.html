@@ -1,0 +1,81 @@
+<!doctype html>
+<!-- Sanitized structural fixture: Amazon.co.uk orders. All values are synthetic. -->
+<html lang="en-GB">
+<head><meta charset="utf-8"><title>Your Orders - fixture</title></head>
+<body>
+<main>
+  <h1>Your Orders</h1>
+
+  <form method="get" action="/your-orders/orders">
+    <select id="time-filter" name="timeFilter">
+      <option value="last30">last 30 days</option>
+      <option value="months-3" selected>past three months</option>
+      <option value="year-2026">2026</option>
+      <option value="year-2025">2025</option>
+      <option value="year-2006">2006</option>
+    </select>
+    <input type="submit" value="Go">
+  </form>
+
+  <div class="order-card js-order-card">
+    <div class="a-row a-size-mini">
+      <span class="a-color-secondary">ORDER PLACED</span>
+      <span>30 December 2026</span>
+    </div>
+    <div class="a-row a-size-mini">
+      <span class="a-color-secondary">TOTAL</span>
+      <span>£12.34</span>
+    </div>
+    <div class="a-row a-size-mini">
+      <span class="a-color-secondary">SHIP TO</span>
+      <span>Synthetic Recipient</span>
+    </div>
+    <div class="a-row a-size-mini">
+      <span class="a-color-secondary">ORDER #</span>
+      <span>000-0000000-0000000</span>
+    </div>
+    <div class="a-row">
+      <a href="/your-orders/order-details?orderID=000-0000000-0000000&amp;ref_=fixture">View order details</a>
+    </div>
+    <div class="a-row">
+      <a class="a-link-normal" href="/dp/B000000001?ref_=fixture">Synthetic Product One</a>
+    </div>
+    <div class="a-row">
+      <a class="a-link-normal" href="/dp/B000000002?ref_=fixture">Synthetic Product Two</a>
+    </div>
+    <div class="a-row">
+      <a class="a-button-text" href="/progress-tracker/package?orderId=000-0000000-0000000&amp;shipmentId=SYNTHETIC&amp;ref_=fixture">Track package</a>
+      <a class="a-button-text" href="/spr/returns/cart?orderId=000-0000000-0000000&amp;ref_=fixture">Return or Replace Items</a>
+    </div>
+  </div>
+
+  <div class="order-card js-order-card">
+    <div class="a-row a-size-mini">
+      <span class="a-color-secondary">ORDER PLACED</span>
+      <span>5 January 2026</span>
+    </div>
+    <div class="a-row a-size-mini">
+      <span class="a-color-secondary">TOTAL</span>
+      <span>£5.00</span>
+    </div>
+    <div class="a-row a-size-mini">
+      <span class="a-color-secondary">SHIP TO</span>
+      <span>Synthetic Recipient</span>
+    </div>
+    <div class="a-row a-size-mini">
+      <span class="a-color-secondary">ORDER #</span>
+      <span>000-0000000-0000001</span>
+    </div>
+    <div class="a-row">
+      <a class="a-link-normal" href="/dp/B000000003?ref_=fixture">Synthetic Product Three</a>
+    </div>
+  </div>
+
+  <div id="pagination">
+    <a href="/your-orders/orders?page=0&amp;ref_=fixture">1</a>
+    <a href="/your-orders/orders?page=1&amp;ref_=fixture">2</a>
+    <a href="/your-orders/orders?page=1&amp;ref_=fixture">Next</a>
+  </div>
+</main>
+</body>
+</html>

@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "batchId": "example-amazon-0001",
+  "source": "amazon.co.uk",
+  "collectedAt": "2027-01-01T10:05:00Z",
+  "context": {
+    "profile": "Synthetic Prime Profile"
+  },
+  "flows": [
+    {
+      "flow": "amazon.orders",
+      "status": "complete",
+      "dateRange": {
+        "first": "2026-02-01",
+        "last": "2026-03-01"
+      },
+      "resources": [
+        {
+          "key": "product:B000000001",
+          "type": "device",
+          "name": "Synthetic Product One",
+          "url": "https://www.amazon.co.uk/dp/B000000001",
+          "categories": [
+            "Electronics & Photo",
+            "Headphones"
+          ]
+        },
+        {
+          "key": "product:B000000002",
+          "type": "household",
+          "name": "Synthetic Product Two",
+          "url": "https://www.amazon.co.uk/dp/B000000002",
+          "categories": [
+            "Home & Kitchen",
+            "Bedding"
+          ]
+        }
+      ],
+      "interactions": [
+        {
+          "resource": "product:B000000001",
+          "kind": "purchased",
+          "count": 2,
+          "first": "2026-02-01",
+          "last": "2026-03-01"
+        }
+      ]
+    },
+    {
+      "flow": "amazon.prime_video.watch_history",
+      "status": "partial",
+      "stopReason": "Stopped at the configured page cap.",
+      "warnings": [
+        "Older history may not be included."
+      ],
+      "dateRange": {
+        "first": "2026-04-01",
+        "last": "2026-04-03"
+      },
+      "resources": [
+        {
+          "key": "video:00000000000000000000000001",
+          "type": "movie",
+          "name": "Synthetic Prime Film",
+          "url": "https://www.amazon.co.uk/gp/video/detail/00000000000000000000000001"
+        },
+        {
+          "key": "video:00000000000000000000000002",
+          "type": "series",
+          "name": "Synthetic Prime Series",
+          "url": "https://www.amazon.co.uk/gp/video/detail/00000000000000000000000002"
+        },
+        {
+          "key": "video:00000000000000000000000003",
+          "type": "episode",
+          "name": "Synthetic Prime Episode",
+          "url": "https://www.amazon.co.uk/gp/video/detail/00000000000000000000000003",
+          "partOf": "video:00000000000000000000000002"
+        }
+      ],
+      "interactions": [
+        {
+          "resource": "video:00000000000000000000000001",
+          "kind": "watched",
+          "count": 1,
+          "first": "2026-04-01",
+          "last": "2026-04-01"
+        },
+        {
+          "resource": "video:00000000000000000000000003",
+          "kind": "watched",
+          "count": 2,
+          "first": "2026-04-02",
+          "last": "2026-04-03"
+        }
+      ]
+    },
+    {
+      "flow": "amazon.lists",
+      "status": "complete",
+      "resources": [
+        {
+          "key": "list:EXAMPLELIST1",
+          "type": "productList",
+          "name": "Synthetic Wish List",
+          "url": "https://www.amazon.co.uk/hz/wishlist/ls/EXAMPLELIST1"
+        },
+        {
+          "key": "product:B000000001",
+          "type": "device",
+          "name": "Synthetic Product One",
+          "url": "https://www.amazon.co.uk/dp/B000000001"
+        },
+        {
+          "key": "product:B000000003",
+          "type": "grocery",
+          "name": "Synthetic Product Three",
+          "url": "https://www.amazon.co.uk/dp/B000000003",
+          "categories": [
+            "Grocery",
+            "Drinks"
+          ]
+        }
+      ],
+      "memberships": [
+        {
+          "list": "list:EXAMPLELIST1",
+          "item": "product:B000000001",
+          "dateAdded": "2026-05-01",
+          "quantity": 1
+        },
+        {
+          "list": "list:EXAMPLELIST1",
+          "item": "product:B000000003",
+          "dateAdded": "2026-05-02"
+        }
+      ]
+    }
+  ]
+}

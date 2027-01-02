@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en-GB">
+<head><meta charset="utf-8"><title>Amazon.co.uk - Synthetic Custom List</title></head>
+<body>
+<main id="wishlist-page">
+  <div id="list-header">
+    <span id="profile-list-name">Synthetic Custom List</span>
+    <span id="listPrivacy">Private</span>
+  </div>
+  <ul id="wishlist-items"></ul>
+</main>
+<script>
+  const items = document.getElementById("wishlist-items");
+  window.__deleted = 0;
+
+  function addItem(item) {
+    const holder = document.createElement("li");
+    holder.className = "a-spacing-base g-item-sortable";
+    holder.setAttribute("data-itemid", item.itemId);
+    holder.setAttribute("data-id", item.itemId);
+    holder.setAttribute("data-price", "7.50");
+    holder.innerHTML = `
+      <a href="/dp/${item.asin}/?coliid=${item.itemId}&amp;colid=EXAMPLELIST2&amp;psc=1&amp;ref_=fixture">
+        <img alt="${item.title}" src="synthetic.jpg">
+      </a>
+      <a href="/dp/${item.asin}/?coliid=${item.itemId}&amp;colid=EXAMPLELIST2&amp;psc=1&amp;ref_=fixture">
+        <span id="itemName_${item.itemId}">${item.title}</span>
+      </a>
+      <span id="itemPrice_${item.itemId}">&pound;7.50</span>
+      <span id="itemAddedDate_${item.itemId}">Item added ${item.added}</span>
+      <div id="itemQuantityRow_${item.itemId}"><span>Quantity: ${item.quantity}</span></div>
+      <div id="itemPriorityRow_${item.itemId}"></div>
+      <div id="itemCommentRow_${item.itemId}"></div>
+    `;
+    items.append(holder);
+  }
+
+  addItem({
+    itemId: "I000000000011", asin: "B000000002",
+    title: "Synthetic Product Two", added: "7 January 2026", quantity: 4,
+  });
+  addItem({
+    itemId: "I000000000012", asin: "B000000004",
+    title: "Synthetic Product Four", added: "1 February 2026", quantity: 3,
+  });
+</script>
+</body>
+</html>

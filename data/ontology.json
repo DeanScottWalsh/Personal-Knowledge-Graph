@@ -264,7 +264,11 @@
             "notes",
             "book",
             "chat",
-            "searchQuery"
+            "searchQuery",
+            "series",
+            "episode",
+            "productList",
+            "video"
           ]
         },
         {
@@ -351,6 +355,33 @@
         {
           "name": "searchContext",
           "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "source",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "sourceId",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "genres",
+          "type": "list",
           "required": false,
           "low": null,
           "high": null,
@@ -510,6 +541,82 @@
         {
           "name": "visitCount",
           "type": "int",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "Item",
+      "properties": [
+        {
+          "name": "name",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "type",
+          "type": "str",
+          "required": true,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            "device",
+            "clothing",
+            "health",
+            "household",
+            "book",
+            "other",
+            "grocery"
+          ]
+        },
+        {
+          "name": "url",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "description",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "categories",
+          "type": "list",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "source",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "sourceId",
+          "type": "str",
           "required": false,
           "low": null,
           "high": null,
@@ -968,7 +1075,49 @@
             "modified",
             "bookmarked",
             "watched",
-            "liked"
+            "liked",
+            "purchased",
+            "rated"
+          ]
+        },
+        {
+          "name": "count",
+          "type": "int",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "first",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "last",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "rating",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": [
+            "thumbsDown",
+            "thumbsUp",
+            "twoThumbsUp"
           ]
         }
       ]
@@ -1082,6 +1231,146 @@
       "source": "Resource",
       "target": "Resource",
       "properties": []
+    },
+    {
+      "name": "CONTAINS",
+      "source": "Resource",
+      "target": "Resource",
+      "properties": [
+        {
+          "name": "dateAdded",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "quantity",
+          "type": "int",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "PART_OF",
+      "source": "Resource",
+      "target": "Resource",
+      "properties": []
+    },
+    {
+      "name": "CONTAINS",
+      "source": "Resource",
+      "target": "Item",
+      "properties": [
+        {
+          "name": "dateAdded",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "quantity",
+          "type": "int",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "PURCHASED",
+      "source": "Person",
+      "target": "Item",
+      "properties": [
+        {
+          "name": "count",
+          "type": "int",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "first",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "last",
+          "type": "date",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "ABOUT",
+      "source": "Item",
+      "target": "Topic",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "origin",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
+    },
+    {
+      "name": "BELONGS_TO",
+      "source": "Item",
+      "target": "Genre",
+      "properties": [
+        {
+          "name": "strength",
+          "type": "float",
+          "required": true,
+          "low": 0.0,
+          "high": 100.0,
+          "unit": "",
+          "choices": []
+        },
+        {
+          "name": "origin",
+          "type": "str",
+          "required": false,
+          "low": null,
+          "high": null,
+          "unit": "",
+          "choices": []
+        }
+      ]
     }
   ]
 }

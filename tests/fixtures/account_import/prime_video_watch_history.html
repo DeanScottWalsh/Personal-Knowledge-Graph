@@ -1,0 +1,59 @@
+<!doctype html>
+<!-- Sanitized structural fixture: Prime Video watch history. All values are synthetic. -->
+<html lang="en-GB">
+<head><meta charset="utf-8"><title>Prime Video: Account &amp; Settings - fixture</title></head>
+<body>
+<header>
+  <button type="button" aria-label="Profile, Settings, and Account" aria-expanded="true"
+          data-testid="pv-nav-account-and-profiles-dropdown-trigger"></button>
+  <div data-testid="pv-nav-account-and-profiles-dropdown">
+    <span data-testid="active-profile-ExampleProfile" aria-hidden="true"></span>
+    <button type="button" data-testid="pv-nav-change-profile-amzn1.actor.person.oid.OTHERPROFILE">Other Profile</button>
+    <a data-testid="pv-nav-settings" href="/gp/video/settings?ref_=fixture">Account &amp; Settings</a>
+  </div>
+</header>
+
+<main>
+  <h1>Watch History</h1>
+  <div data-testid="activity-history-items">
+    <div>Watch History</div>
+    <ul>
+      <li>
+        <div data-testid="wh-date-1 January 2026"><h3>1 January 2026</h3></div>
+        <ul>
+          <li>
+            <div data-testid="activity-history-item">
+              <a aria-label="Synthetic Movie" href="/gp/video/detail/00000000000000000000000001?ref_=fixture">
+                <img alt="Synthetic Movie" src="synthetic.jpg">
+              </a>
+              <a href="/gp/video/detail/00000000000000000000000001?ref_=fixture">Synthetic Movie</a>
+              <form>
+                <button type="button" aria-label="Delete Synthetic Movie from Watch History">Delete movie from Watch History</button>
+              </form>
+            </div>
+          </li>
+        </ul>
+      </li>
+      <li>
+        <div data-testid="wh-date-31 December 2025"><h3>31 December 2025</h3></div>
+        <ul>
+          <li>
+            <div data-testid="activity-history-item">
+              <a aria-label="Synthetic Series - Season 1" href="/gp/video/detail/00000000000000000000000002?ref_=fixture">
+                <img alt="Synthetic Series - Season 1" src="synthetic.jpg">
+              </a>
+              <a href="/gp/video/detail/00000000000000000000000002?ref_=fixture">Synthetic Series - Season 1</a>
+              <div data-testid="wh-episodes-watched-00000000-0000-0000-0000-000000000002">3 episodes watched</div>
+              <form>
+                <button type="button" aria-label="Delete Synthetic Series - Season 1 from Watch History">Delete episodes from Watch History</button>
+              </form>
+            </div>
+          </li>
+        </ul>
+      </li>
+    </ul>
+    <div data-testid="infinite-scroll-trigger"></div>
+  </div>
+</main>
+</body>
+</html>

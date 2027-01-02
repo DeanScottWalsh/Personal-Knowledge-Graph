@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en-GB">
+<head><meta charset="utf-8"><title>Your Orders - year-2006</title></head>
+<body>
+  <div id="a-page">
+    <h1>Your Orders</h1>
+    <div class="orders-filter">
+      <form class="js-time-filter-form a-spacing-none" method="get" action="/your-orders/orders">
+        <select id="time-filter" name="timeFilter">
+          <option value="last30">last 30 days</option>
+          <option value="months-3">past three months</option>
+          <option value="year-2026">2026</option>
+          <option value="year-2025">2025</option>
+          <option value="year-2006" selected>2006</option>
+        </select>
+        <input type="submit" value="Go">
+      </form>
+    </div>
+    <div class="a-section a-spacing-top-medium a-text-center">You didn't place an order in this period.</div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Runner fixture — waiting page</title>
+</head>
+<body data-runner-page="wait">
+  <main>
+    <h1>Runner fixture waiting page</h1>
+    <p>This page waits for a synthetic signal so the run can be paused manually while waiting.</p>
+    <p><button id="set-ready" type="button">Set page ready</button></p>
+    <p><a id="continue-link" data-runner-next hidden href="final.html">Continue to the final page</a></p>
+  </main>
+  <script>
+    const button = document.getElementById("set-ready");
+    button.addEventListener("click", () => {
+      document.body.dataset.runnerReady = "true";
+      button.hidden = true;
+      document.getElementById("continue-link").hidden = false;
+    });
+  </script>
+</body>
+</html>

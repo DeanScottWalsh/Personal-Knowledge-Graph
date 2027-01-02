@@ -1,0 +1,73 @@
+<!doctype html>
+<!-- Sanitized structural fixture: Netflix Rated tab. All values are synthetic. -->
+<html lang="en">
+<head><meta charset="utf-8"><title>Watch history and ratings - Netflix (fixture)</title></head>
+<body>
+<main data-uia="rating-history-page+page">
+  <div data-uia="rating-history-page+tabbed-layout+tabs" role="tablist">
+    <button role="tab" aria-selected="false" data-uia="rating-history-page+tab+watched">Watched</button>
+    <button role="tab" aria-selected="true" data-uia="rating-history-page+tab+rated">Rated</button>
+  </div>
+
+  <!-- Observed selection signal (Dec 2026): no aria-pressed; selected chip is visually
+       black with a white icon. The inner chip span used a different build-generated
+       class from unselected chips. Those classes are unstable and must not be used as
+       production selectors. The class names below preserve what was observed. -->
+  <div data-uia="rating-history-page+list-item">
+    <div data-uia="rating-history-page+list-item+action-list">
+      <div>
+        <span data-uia="rating-history-page+list-item+description">01/01/26 Synthetic Movie</span>
+        <a data-uia="rating-history-page+list-item+description+title-link"
+           href="https://www.netflix.com/title/80000001">Synthetic Movie</a>
+      </div>
+      <div role="group">
+        <button type="button" aria-label="Thumbs down rating" data-uia="rating-history-page+list-item+thumbs-down-btn">
+          <div aria-hidden="true" data-uia="rating-history-page+list-item+thumbs-down-btn+icon-wrapper">
+            <span class="default-ltr-iqcdef-cache-1qx1yx7 em2cihb0"><svg viewBox="0 0 16 16" data-icon="ThumbsDownSmall"></svg></span>
+          </div>
+        </button>
+        <button type="button" aria-label="Thumbs up rating" data-uia="rating-history-page+list-item+thumbs-up-btn">
+          <div aria-hidden="true" data-uia="rating-history-page+list-item+thumbs-up-btn+icon-wrapper">
+            <span class="default-ltr-iqcdef-cache-1xkptb9 em2cihb0"><svg viewBox="0 0 16 16" data-icon="ThumbsUpSmall"></svg></span>
+          </div>
+        </button>
+        <button type="button" aria-label="Thumbs up two rating" data-uia="rating-history-page+list-item+thumbs-way-up-btn">
+          <div aria-hidden="true" data-uia="rating-history-page+list-item+thumbs-way-up-btn+icon-wrapper">
+            <span class="default-ltr-iqcdef-cache-1xkptb9 em2cihb0"><svg viewBox="0 0 16 16" data-icon="ThumbsUpTwoSmall"></svg></span>
+          </div>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div data-uia="rating-history-page+list-item">
+    <div data-uia="rating-history-page+list-item+action-list">
+      <div>
+        <span data-uia="rating-history-page+list-item+description">31/12/25 Synthetic Series</span>
+        <a data-uia="rating-history-page+list-item+description+title-link"
+           href="https://www.netflix.com/title/80000002">Synthetic Series</a>
+      </div>
+      <div role="group">
+        <button type="button" aria-label="Thumbs down rating" data-uia="rating-history-page+list-item+thumbs-down-btn">
+          <div aria-hidden="true" data-uia="rating-history-page+list-item+thumbs-down-btn+icon-wrapper">
+            <span class="default-ltr-iqcdef-cache-1xkptb9 em2cihb0"><svg viewBox="0 0 16 16" data-icon="ThumbsDownSmall"></svg></span>
+          </div>
+        </button>
+        <button type="button" aria-label="Thumbs up rating" data-uia="rating-history-page+list-item+thumbs-up-btn">
+          <div aria-hidden="true" data-uia="rating-history-page+list-item+thumbs-up-btn+icon-wrapper">
+            <span class="default-ltr-iqcdef-cache-1xkptb9 em2cihb0"><svg viewBox="0 0 16 16" data-icon="ThumbsUpSmall"></svg></span>
+          </div>
+        </button>
+        <button type="button" aria-label="Thumbs up two rating" data-uia="rating-history-page+list-item+thumbs-way-up-btn">
+          <div aria-hidden="true" data-uia="rating-history-page+list-item+thumbs-way-up-btn+icon-wrapper">
+            <span class="default-ltr-iqcdef-cache-1qx1yx7 em2cihb0"><svg viewBox="0 0 16 16" data-icon="ThumbsUpTwoSmall"></svg></span>
+          </div>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <button type="button" data-uia="rating-history-page+show-more-btn">Show more</button>
+</main>
+</body>
+</html>

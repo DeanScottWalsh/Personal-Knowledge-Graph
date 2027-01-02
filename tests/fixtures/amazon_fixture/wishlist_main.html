@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en-GB">
+<head><meta charset="utf-8"><title>Amazon.co.uk - Synthetic Wish List</title></head>
+<body>
+<main id="wishlist-page">
+  <div id="list-header">
+    <span id="profile-list-name">Synthetic Wish List</span>
+    <span id="listPrivacy">Public</span>
+    <a href="/hz/wishlist/ls?triggerElementID=createList&amp;ref_=fixture">Create a List</a>
+  </div>
+  <ul id="wishlist-items"></ul>
+  <button type="button" id="load-more-button"><span>Load more</span></button>
+</main>
+<script>
+  let page = 0;
+  const items = document.getElementById("wishlist-items");
+  const loadMore = document.getElementById("load-more-button");
+  window.__deleted = 0;
+
+  function itemMarkup(item) {
+    const holder = document.createElement("li");
+    holder.className = "a-spacing-base g-item-sortable";
+    holder.setAttribute("data-itemid", item.itemId);
+    holder.setAttribute("data-id", item.itemId);
+    holder.setAttribute("data-price", "11.99");
+    holder.setAttribute(
+      "data-reposition-action-params",
+      JSON.stringify({
+        listType: "WishList",
+        itemExternalId: `ASIN:${item.asin}|${item.itemId}`,
+        sid: "000-0000000-0000000",
+      }),
+    );
+    holder.innerHTML = `
+      <a href="/dp/${item.asin}/?coliid=${item.itemId}&amp;colid=EXAMPLELIST1&amp;psc=1&amp;ref_=fixture">
+        <img alt="${item.title}" src="synthetic.jpg">
+      </a>
+      <a href="/dp/${item.asin}/?coliid=${item.itemId}&amp;colid=EXAMPLELIST1&amp;psc=1&amp;ref_=fixture">
+        <span id="itemName_${item.itemId}">${item.title}</span>
+      </a>
+      <span id="itemPrice_${item.itemId}">&pound;11.99</span>
+      <span id="itemAddedDate_${item.itemId}">Item added ${item.added}</span>
+      <div id="itemQuantityRow_${item.itemId}"><span>Quantity: ${item.quantity}</span></div>
+      <div id="itemPriorityRow_${item.itemId}"><span>Priority: high</span></div>
+      <div id="itemCommentRow_${item.itemId}"><span>Synthetic gift note</span></div>
+      <button type="button" aria-label="Delete ${item.title}">Delete</button>
+    `;
+    holder.querySelector("button").addEventListener("click", () => {
+      window.__deleted += 1;
+      holder.remove();
+    });
+    return holder;
+  }
+
+  function appendPage() {
+    if (page === 0) {
+      items.append(
+        itemMarkup({
+          itemId: "I000000000001", asin: "B000000001",
+          title: "Synthetic Product One", added: "30 December 2026", quantity: 1,
+        }),
+        itemMarkup({
+          itemId: "I000000000002", asin: "B000000002",
+          title: "Synthetic Product Two", added: "5 January 2026", quantity: 2,
+        }),
+      );
+    } else if (page === 1) {
+      items.append(
+        itemMarkup({
+          itemId: "I000000000003", asin: "B000000003",
+          title: "Synthetic Product Three", added: "20 November 2025", quantity: 1,
+        }),
+      );
+      loadMore.remove();
+    }
+    page += 1;
+  }
+
+  loadMore.addEventListener("click", () => window.setTimeout(appendPage, 350));
+  appendPage();
+</script>
+</body>
+</html>

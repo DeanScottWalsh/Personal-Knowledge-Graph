@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Graph Knowledge Account Importer</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="popup">
+    <header class="header">
+      <div class="brand-mark" aria-hidden="true">GK</div>
+      <div>
+        <h1>Account Importer</h1>
+        <p>Send selected data to your local Graph Knowledge app.</p>
+      </div>
+    </header>
+
+    <main>
+      <section class="card" aria-labelledby="connection-heading">
+        <div class="row-between">
+          <h2 id="connection-heading">App connection</h2>
+          <span id="connection-pill" class="pill" data-state="checking">Checking</span>
+        </div>
+        <p id="connection-status" class="muted">Checking the app connection...</p>
+
+        <form id="pair-form" novalidate>
+          <label for="endpoint">App address</label>
+          <input id="endpoint" name="endpoint" type="text" spellcheck="false" autocomplete="off"
+                 placeholder="http://127.0.0.1:48765">
+          <label for="pair-code">Pairing code</label>
+          <input id="pair-code" name="pair-code" type="text" spellcheck="false" autocomplete="off"
+                 autocapitalize="characters" maxlength="16" placeholder="XXXX-XXXX">
+          <p class="hint">In the app, open <strong>Settings</strong> and choose <strong>Create pairing code</strong>.</p>
+          <button id="pair-button" class="button primary wide" type="submit">Pair with app</button>
+        </form>
+
+        <p id="popup-message" class="message" role="status" hidden></p>
+
+        <div id="paired-actions" class="button-row" hidden>
+          <button id="open-runner" class="button primary" type="button">Open import runner</button>
+        </div>
+        <div class="small-actions">
+          <button id="toggle-pair" class="link-button" type="button" hidden>Pair again or change address</button>
+          <button id="forget-pairing" class="link-button danger" type="button" hidden>Forget this browser</button>
+        </div>
+      </section>
+
+      <section id="last-run-card" class="card" aria-labelledby="last-run-heading" hidden>
+        <h2 id="last-run-heading">Last run</h2>
+        <p id="last-run-status" class="last-run-status"></p>
+        <p id="last-run-detail" class="muted"></p>
+        <p id="last-run-delivery" class="last-run-delivery" hidden></p>
+      </section>
+
+      <p class="privacy-note">
+        Collection starts only when you start a flow in the runner. The extension does not
+        collect data in the background or read passwords, cookies or browsing history.
+      </p>
+    </main>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

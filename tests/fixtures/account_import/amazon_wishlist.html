@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- Sanitized structural fixture: Amazon.co.uk standard wishlist page.
+     All values are synthetic. Comments, priority, price and session IDs are included
+     only so tests can prove that the collector excludes them. -->
+<html lang="en-GB">
+<head><meta charset="utf-8"><title>Amazon.co.uk - fixture</title></head>
+<body>
+<main id="wishlist-page">
+  <div id="list-header">
+    <span id="profile-list-name">Synthetic Wish List</span>
+    <span id="listPrivacy">Public</span>
+    <a href="/hz/wishlist/ls?triggerElementID=createList&amp;ref_=fixture">Create a List</a>
+  </div>
+
+  <div data-itemid="I000000000000" data-id="I000000000000" data-price="11.99"
+       data-reposition-action-params='{"listType":"WishList","itemExternalId":"ASIN:B000000001|I000000000000","sid":"000-0000000-0000000"}'>
+    <a href="/dp/B000000001/?coliid=I000000000000&amp;colid=EXAMPLELIST1&amp;psc=1&amp;ref_=fixture">
+      <img alt="Synthetic Product One" src="synthetic.jpg">
+    </a>
+    <a href="/dp/B000000001/?coliid=I000000000000&amp;colid=EXAMPLELIST1&amp;psc=1&amp;ref_=fixture">
+      <span id="itemName_I000000000000">Synthetic Product One</span>
+    </a>
+    <span id="itemPrice_I000000000000">£11.99</span>
+    <span id="itemAddedDate_I000000000000">Item added 30 December 2026</span>
+    <div id="itemQuantityRow_I000000000000"><span>Quantity: 1</span></div>
+    <div id="itemPriorityRow_I000000000000"><span id="itemPriority_I000000000000">Priority: high</span></div>
+    <div id="itemCommentRow_I000000000000"><span id="itemComment_I000000000000">Synthetic gift note</span></div>
+    <button type="button" aria-label="Delete Synthetic Product One">Delete</button>
+  </div>
+
+  <div data-itemid="I000000000001" data-id="I000000000001" data-price="7.50"
+       data-reposition-action-params='{"listType":"WishList","itemExternalId":"ASIN:B000000002|I000000000001","sid":"000-0000000-0000000"}'>
+    <a href="/dp/B000000002/?coliid=I000000000001&amp;colid=EXAMPLELIST1&amp;psc=1&amp;ref_=fixture">
+      <span id="itemName_I000000000001">Synthetic Product Two</span>
+    </a>
+    <span id="itemPrice_I000000000001">£7.50</span>
+    <span id="itemAddedDate_I000000000001">Item added 5 January 2026</span>
+    <div id="itemQuantityRow_I000000000001"><span>Quantity: 2</span></div>
+    <div id="itemPriorityRow_I000000000001"></div>
+    <div id="itemCommentRow_I000000000001"></div>
+  </div>
+</main>
+</body>
+</html>

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import math
 import sys
 import tempfile
@@ -10,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 import generate_topics  # noqa: E402
+import gui  # noqa: E402
 import storage  # noqa: E402
 from ontology import NodeType, Ontology, PropertyDef, RelationshipType  # noqa: E402
 
@@ -25,6 +27,13 @@ ONTOLOGY = Ontology(
             PropertyDef("description"),
             PropertyDef("keywords", "list"),
         )),
+        NodeType("Item", (
+            PropertyDef("name", required=True),
+            PropertyDef("type", required=True),
+            PropertyDef("description"),
+            PropertyDef("categories", "list"),
+            PropertyDef("url"),
+        )),
         NodeType("Topic", (
             PropertyDef("name", required=True),
             PropertyDef("description"),
@@ -36,6 +45,8 @@ ONTOLOGY = Ontology(
     relationship_types=(
         RelationshipType("ABOUT", "Resource", "Topic", (STRENGTH, ORIGIN)),
         RelationshipType("BELONGS_TO", "Resource", "Genre", (STRENGTH, ORIGIN)),
+        RelationshipType("ABOUT", "Item", "Topic", (STRENGTH, ORIGIN)),
+        RelationshipType("BELONGS_TO", "Item", "Genre", (STRENGTH, ORIGIN)),
         RelationshipType("INTERESTED_IN", "Person", "Topic", (STRENGTH, ORIGIN)),
         RelationshipType("INTERESTED_IN", "Person", "Genre", (STRENGTH, ORIGIN)),
         RelationshipType("RELATED_TO", "Topic", "Topic", (STRENGTH, ORIGIN)),
@@ -393,6 +404,111 @@ class GenerateTopicsTests(unittest.TestCase):
         self.assertNotIn("Horror", [spec["props"].get("name") for spec in proposal.new_nodes])
         self.assertNotIn("News", [spec["props"].get("name") for spec in proposal.new_nodes])
 
+    def test_book_item_category_label_creates_new_topic_and_about_link(self):
+        nodes, rels = base_graph()
+        nodes.append(node(
+            2, ["Item"],
+            name="The Awakened Brain: The Psychology of Spirituality and Our Search for Meaning",
+            type="book",
+            categories=[
+                "Books", "University Textbooks", "Medicine & Health Sciences",
+                "Medicine", "Basic Sciences", "Neuroscience",
+            ],
+            url="https://www.amazon.co.uk/dp/B08WHDBKTK",
+        ))
+        proposal, embedder = self.propose(nodes, rels)
+        topics = [spec for spec in proposal.new_nodes if "Topic" in spec["labels"]]
+        self.assertEqual([spec["props"]["name"] for spec in topics], ["Neuroscience"])
+        about = edges(proposal, "ABOUT", "new")
+        self.assertEqual(len(about), 1)
+        self.assertEqual(about[0]["source"], "n2")
+        self.assertEqual(about[0]["target"], topics[0]["ref"])
+        self.assertGreaterEqual(about[0]["props"]["strength"], 70)
+        self.assertEqual(about[0]["props"]["origin"], "generated")
+        self.assertTrue(any("Neuroscience" in text for text in embedder.seen))
+        self.assertTrue(any(
+            suggestion["kind"] == "Topic" and suggestion["name"] == "Neuroscience"
+            and suggestion["new"] for suggestion in proposal.suggestions
+        ))
+        next_id = generate_topics.apply_proposal(nodes, rels, 3, proposal)
+        self.assertEqual(next_id, 4)
+        self.assertTrue(any(rel["type"] == "ABOUT" and rel["source"] == "n2" for rel in rels))
+        second, _ = self.propose(nodes, rels)
+        self.assertTrue(second.is_empty(), second.report)
+
+    def test_book_item_category_label_links_existing_topic(self):
+        nodes, rels = base_graph()
+        nodes += [
+            node(2, ["Topic"], name="Neuroscience"),
+            node(3, ["Item"], name="Synthetic Neuroscience Book", type="book",
+                 categories=["Books", "University Textbooks", "Neuroscience"]),
+        ]
+        proposal, _ = self.propose(nodes, rels)
+        self.assertEqual([spec for spec in proposal.new_nodes if "Topic" in spec["labels"]], [])
+        about = edges(proposal, "ABOUT", "new")
+        self.assertEqual([(rel["source"], rel["target"]) for rel in about], [("n3", "n2")])
+        self.assertEqual(about[0]["props"]["origin"], "generated")
+
+    def test_book_item_categories_can_feed_controlled_genres(self):
+        nodes, rels = base_graph()
+        nodes += [
+            node(3, ["Item"], name="Synthetic Sci-Fi Book One", type="book",
+                 categories=["Books", "Science Fiction & Fantasy", "Science Fiction"]),
+            node(4, ["Item"], name="Synthetic Sci-Fi Book Two", type="book",
+                 categories=["Books", "Science Fiction"]),
+        ]
+        proposal, _ = self.propose(nodes, rels)
+        genres = [spec for spec in proposal.new_nodes if "Genre" in spec["labels"]]
+        self.assertEqual([spec["props"]["name"] for spec in genres], ["Science Fiction"])
+        belongs = edges(proposal, "BELONGS_TO", "new")
+        self.assertEqual({rel["source"] for rel in belongs}, {"n3", "n4"})
+        self.assertTrue(all(
+            rel["props"]["origin"] == "generated" and rel["props"]["strength"] >= 70
+            for rel in belongs
+        ))
+        self.assertEqual([spec for spec in proposal.new_nodes if "Topic" in spec["labels"]], [])
+
+    def test_generic_video_resources_use_explicit_source_genres(self):
+        nodes, rels = base_graph()
+        nodes += [
+            node(2, ["Resource"], name="Synthetic Film One", type="video",
+                 genres=["Comedies", "Action & Adventure Movies", "Surreal"]),
+            node(3, ["Resource"], name='Synthetic Series: Season 1: "Episode A"', type="video",
+                 genres=["Sitcoms", "Sci-Fi Series", "Comedy Series"]),
+            node(4, ["Resource"], name="Synthetic Film Two", type="video",
+                 genres=["Documentaries"]),
+            node(5, ["Resource"], name="Synthetic Film Three", type="video",
+                 genres=["Documentaries", "Action & Adventure Movies"]),
+            node(6, ["Resource"], name="Synthetic Film Four", type="video",
+                 genres=["Sci-Fi Series"]),
+        ]
+        proposal, embedder = self.propose(nodes, rels)
+        genres = [spec for spec in proposal.new_nodes if "Genre" in spec["labels"]]
+        self.assertEqual(
+            sorted(spec["props"]["name"] for spec in genres),
+            ["Action", "Adventure", "Comedy", "Documentary", "Science Fiction"],
+        )
+        self.assertNotIn("Surreal", [spec["props"]["name"] for spec in genres])
+        # The generic Netflix Resource.type ('video') is no longer excluded from
+        # topic/genre generation, and its explicit genres enter the embedding text.
+        self.assertEqual(proposal.stats.get("excluded_other_type", 0), 0)
+        self.assertEqual(proposal.stats.get("direct_items", 0), 5)
+        self.assertTrue(any(
+            "Genres: Comedies, Action & Adventure Movies, Surreal" in text
+            for text in embedder.seen
+        ))
+        by_name = {spec["props"]["name"]: spec["ref"] for spec in genres}
+        action_sources = {
+            rel["source"] for rel in edges(proposal, "BELONGS_TO", "new")
+            if rel["target"] == by_name["Action"]
+        }
+        self.assertEqual(action_sources, {"n2", "n5"})
+        comedy_sources = {
+            rel["source"] for rel in edges(proposal, "BELONGS_TO", "new")
+            if rel["target"] == by_name["Comedy"]
+        }
+        self.assertEqual(comedy_sources, {"n2", "n3"})
+
     def test_removing_a_new_topic_keeps_other_suggestions(self):
         nodes, rels = base_graph()
         nodes += [
@@ -681,6 +797,131 @@ class GenerateTopicsTests(unittest.TestCase):
         self.assertGreater(recent, 0.95)
         self.assertGreater(old, generate_topics.RECENCY_FLOOR)
         self.assertLess(old, recent)
+
+    def test_rejected_topic_suggestion_is_filtered_from_new_suggestions(self):
+        nodes, rels = base_graph()
+        nodes.append(node(
+            2, ["Item"], name="Synthetic Neuroscience Book", type="book",
+            categories=["Books", "University Textbooks", "Neuroscience"],
+        ))
+        first, _ = self.propose(nodes, rels)
+        entries = [entry for entry in first.suggestions if entry["kind"] == "Topic"]
+        self.assertEqual(len(entries), 1)
+        identity = entries[0]["identity"]
+        self.assertEqual(identity, generate_topics.suggestion_identity("Topic", "Neuroscience"))
+
+        settings = {**SETTINGS, "rejected_suggestions": [{
+            "key": identity, "kind": "Topic", "name": "Neuroscience",
+        }]}
+        second, _ = self.propose(nodes, rels, settings)
+        self.assertEqual(second.new_nodes, [])
+        self.assertEqual(second.suggestions, [])
+        self.assertFalse(any(rel["type"] == "ABOUT" for rel in second.relationships))
+        self.assertEqual(second.stats["skipped_rejected_suggestion"], 1)
+        self.assertIn("suggestion was previously rejected", second.report)
+
+        # Matching ignores case/punctuation differences in the stored identity.
+        settings_alt = {**SETTINGS, "rejected_suggestions": [
+            {"kind": "Topic", "name": "neuroscience"},
+        ]}
+        third, _ = self.propose(nodes, rels, settings_alt)
+        self.assertEqual(third.new_nodes, [])
+        self.assertEqual(third.suggestions, [])
+
+    def test_rejected_related_topic_suggestion_is_filtered_regardless_of_order(self):
+        nodes, rels = base_graph()
+        nodes += [
+            node(2, ["Topic"], name="Sailing Basics"),
+            node(3, ["Topic"], name="Sailing Knots"),
+            node(4, ["Resource"], name="Sailing Guide", type="bookmark", url="https://example.com/a"),
+            node(5, ["Resource"], name="Sailing Notes", type="bookmark", url="https://example.com/b"),
+        ]
+        for topic_id in ("n2", "n3"):
+            for resource_id in ("n4", "n5"):
+                rels.append({"source": resource_id, "type": "ABOUT", "target": topic_id,
+                             "props": {"strength": 90}})
+        first, _ = self.propose(nodes, rels, today=date(2026, 12, 31))
+        related = [entry for entry in first.suggestions if entry["kind"] == "Related Topic"]
+        self.assertEqual(len(related), 1)
+        reverse_identity = generate_topics.suggestion_identity(
+            "Related Topic", "Sailing Knots <-> Sailing Basics",
+        )
+        self.assertEqual(related[0]["identity"], reverse_identity)
+        settings = {**SETTINGS, "rejected_suggestions": [
+            {"key": reverse_identity, "kind": "Related Topic",
+             "name": "Sailing Knots <-> Sailing Basics"},
+        ]}
+        second, _ = self.propose(nodes, rels, settings, today=date(2026, 12, 31))
+        self.assertFalse(any(rel["type"] == "RELATED_TO" for rel in second.relationships))
+        self.assertFalse(any(entry["kind"] == "Related Topic" for entry in second.suggestions))
+        self.assertIn("suggestion was previously rejected", second.report)
+
+    def test_removed_suggestions_are_persisted_in_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old_settings_file = gui.SETTINGS_FILE
+            gui.SETTINGS_FILE = Path(folder) / "settings.json"
+            try:
+                entry = {
+                    "key": "g1", "kind": "Topic", "name": "Neuroscience",
+                    "identity": "topic:neuroscience",
+                }
+                gui.record_rejected_suggestion(entry)
+                gui.record_rejected_suggestion(entry)
+                stored = json.loads(gui.SETTINGS_FILE.read_text(encoding="utf-8"))
+                self.assertEqual(stored["rejected_suggestions"], [{
+                    "key": "topic:neuroscience", "kind": "Topic", "name": "Neuroscience",
+                }])
+                # Cleanup and unknown suggestion entries are not stored as rejections.
+                gui.record_rejected_suggestion({"key": generate_topics.CLEANUP_KEY, "kind": "Cleanup", "name": "Cleanup"})
+                stored = json.loads(gui.SETTINGS_FILE.read_text(encoding="utf-8"))
+                self.assertEqual(len(stored["rejected_suggestions"]), 1)
+            finally:
+                gui.SETTINGS_FILE = old_settings_file
+
+    def test_rejected_suggestions_can_be_viewed_removed_and_cleared(self):
+        with tempfile.TemporaryDirectory() as folder:
+            settings_path = Path(folder) / "settings.json"
+            settings_path.write_text(json.dumps({
+                "owner": {"type": "app"},
+                "negative_preferences": [{"entity": "fashion", "setting": "NOT_INTERESTED"}],
+                "rejected_suggestions": [
+                    {"key": "topic:neuroscience", "kind": "Topic", "name": "Neuroscience"},
+                    {"key": "related:astronomy|sailing", "kind": "Related Topic",
+                     "name": "Astronomy <-> Sailing"},
+                    {"kind": "Genre", "name": "Documentary"},
+                    "g1",
+                ],
+            }), encoding="utf-8")
+
+            entries = gui.load_rejected_suggestions(settings_path)
+            self.assertEqual([entry["key"] for entry in entries], [
+                "g1", "genre:documentary", "related:astronomy|sailing", "topic:neuroscience",
+            ])
+            self.assertEqual(
+                next(entry for entry in entries if entry["key"] == "genre:documentary")["kind"],
+                "Genre",
+            )
+
+            removed = gui.remove_rejected_suggestions(
+                ["topic:neuroscience", "genre:documentary", "missing"], settings_path,
+            )
+            self.assertEqual(removed, 2)
+            stored = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual([entry["key"] for entry in stored["rejected_suggestions"]], [
+                "g1", "related:astronomy|sailing",
+            ])
+            self.assertEqual(stored["owner"], {"type": "app"})
+            self.assertEqual(stored["negative_preferences"], [
+                {"entity": "fashion", "setting": "NOT_INTERESTED"},
+            ])
+
+            remaining = gui.clear_rejected_suggestions(settings_path)
+            self.assertEqual(remaining, 2)
+            stored = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(stored["rejected_suggestions"], [])
+            self.assertEqual(stored["owner"], {"type": "app"})
+            self.assertEqual(gui.clear_rejected_suggestions(settings_path), 0)
+            self.assertEqual(gui.remove_rejected_suggestions([], settings_path), 0)
 
     def test_negative_preferences_stop_a_generated_topic(self):
         nodes, rels = base_graph()

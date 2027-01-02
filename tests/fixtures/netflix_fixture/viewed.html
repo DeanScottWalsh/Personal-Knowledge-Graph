@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Netflix fixture — viewing history</title>
+</head>
+<body>
+  <main data-uia="viewing-activity-page+page">
+    <h1>Watch History and Ratings</h1>
+    <div data-uia="viewing-activity-page+tabbed-layout+tabs" role="tablist">
+      <button type="button" role="tab" aria-selected="true">Watched</button>
+      <button type="button" role="tab" aria-selected="false">Rated</button>
+    </div>
+    <div id="history-rows"></div>
+    <button type="button" data-uia="viewing-activity-page+show-more-btn" id="show-more" hidden>Show more</button>
+  </main>
+  <script>
+    const pages = [
+      [
+        { id: "81000001", title: "Synthetic Film One", date: "31/12/26" },
+        { id: "81000002", title: 'Synthetic Series: Season 1: "Synthetic Episode One"', date: "30/12/26" },
+        { id: "81000003", title: "Synthetic Film Two", date: "29/12/26" }
+      ],
+      [
+        { id: "81000001", title: "Synthetic Film One", date: "20/12/26" },
+        { id: "81000004", title: "Synthetic Film Three", date: "10/11/26" },
+        { id: "81000005", title: 'Synthetic Series: Season 2: "Synthetic Episode Two"', date: "05/10/26" }
+      ],
+      [
+        { id: "81000006", title: "Synthetic Film Four", date: "01/01/25" }
+      ]
+    ];
+    let pageIndex = 0;
+    const rows = document.getElementById("history-rows");
+    const moreButton = document.getElementById("show-more");
+
+    function appendPage() {
+      const events = pages[pageIndex] || [];
+      for (const event of events) {
+        const row = document.createElement("div");
+        row.setAttribute("data-uia", "viewing-activity-page+list-item");
+
+        const description = document.createElement("span");
+        description.setAttribute("data-uia", "viewing-activity-page+list-item+description");
+        // Match the real page: the date and title are adjacent in textContent.
+        description.textContent = `${event.date}${event.title}`;
+
+        const link = document.createElement("a");
+        link.setAttribute("data-uia", "viewing-activity-page+list-item+description+title-link");
+        link.href = `https://www.netflix.com/title/${event.id}`;
+        link.textContent = event.title;
+
+        row.append(description, link);
+        rows.append(row);
+      }
+      pageIndex += 1;
+      if (pageIndex >= pages.length) moreButton.remove();
+    }
+
+    moreButton.addEventListener("click", () => window.setTimeout(appendPage, 350));
+    // Mimic Netflix's asynchronous history rendering: the page shell exists
+    // before the rows and Show more control arrive.
+    window.setTimeout(() => {
+      moreButton.hidden = false;
+      appendPage();
+    }, 450);
+  </script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Graph Knowledge Account Importer",
+  "version": "1.0.0",
+  "description": "Collects selected Amazon and Netflix data into the Graph Knowledge desktop app.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAseFaScsNaD2671a1ddBxgPVfQ+gDfXnu/+M8e+wYmmT18koTPxVPS7DdhQgLcww0CvhI3wMqaAmnhPa3cQwL28svqDpF7rgnZEEOnh81YLZmWr+57b/2fGI8FzdwgfE1dgptRg+MWo8K/LpZzSx/UVq+Mu9ycJ7olWlNpk9OZAj2NjNBZM6+fOXKfUXha5JRBImO8nbJ886+iYdHIBDlxh45oJj/vcLZVPPYvaSwRChwADReNzZvo0Hl8QhnVm73pIp/qjeJi4fUxFuxiIDaL8ca1XonIVR6ZoObenKVm1rrNLMwL9qINhDEZihydd++mX7y/3OWifrQEgHZ8/8+vQIDAQAB",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "https://www.amazon.co.uk/*",
+    "https://www.netflix.com/*"
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "account-importer@graph-knowledge.local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "action": {
+    "default_title": "Graph Knowledge Account Importer",
+    "default_popup": "popup/popup.html"
+  }
+}

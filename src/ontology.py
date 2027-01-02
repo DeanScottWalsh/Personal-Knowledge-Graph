@@ -1,7 +1,11 @@
+import json
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
 
 PROPERTY_TYPES = ("str", "int", "float", "date", "list")
+
+ITEM_TYPES = ("device", "clothing", "health", "household", "grocery", "book", "other")
 
 
 def range_error(value, low, high):
@@ -83,11 +87,26 @@ def required_key(ontology, labels):
 
 
 def node_identity(node, ontology):
-    key = required_key(ontology, node["labels"])
+    labels = node["labels"]
+    props = node["props"]
+    # Imported resources carry their own stable identity. This lets the same film
+    # or product name exist once for each source without the manual-entry
+    # name/type uniqueness rule merging records that came from different places.
+    for provenance_label in ("Resource", "Item"):
+        if provenance_label not in labels:
+            continue
+        source = props.get("source")
+        source_id = props.get("sourceId")
+        if (
+            isinstance(source, str) and source.strip()
+            and isinstance(source_id, str) and source_id.strip()
+        ):
+            return provenance_label, ("source", "sourceId"), (source, source_id)
+    key = required_key(ontology, labels)
     if key is None:
         return None
     label, names = key
-    values = tuple(node["props"].get(name) for name in names)
+    values = tuple(props.get(name) for name in names)
     if any(value in (None, "", []) for value in values):
         return None
     return label, names, values
@@ -155,6 +174,8 @@ NODE_TYPES: tuple[NodeType, ...] = (
         PropertyDef("name", required=True),
         PropertyDef("url"),
         PropertyDef("type"),
+        PropertyDef("source"),
+        PropertyDef("sourceId"),
         PropertyDef("description"),
         PropertyDef("keywords", "list"),
         PropertyDef("lastVisited", "date"),
@@ -163,6 +184,15 @@ NODE_TYPES: tuple[NodeType, ...] = (
         PropertyDef("watchCount", "int"),
         PropertyDef("watchDays", "int"),
         PropertyDef("searchContext"),
+    )),
+    NodeType("Item", (
+        PropertyDef("name", required=True),
+        PropertyDef("type", required=True, choices=ITEM_TYPES),
+        PropertyDef("url"),
+        PropertyDef("description"),
+        PropertyDef("categories", "list"),
+        PropertyDef("source"),
+        PropertyDef("sourceId"),
     )),
     NodeType("Genre", (PropertyDef("name", required=True), PropertyDef("origin"))),
     NodeType("Place", (
@@ -207,6 +237,24 @@ RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
 ) + (
     RelationshipType("ABOUT", "Resource", "Topic", (PropertyDef("origin"),)),
     RelationshipType("BELONGS_TO", "Resource", "Genre", (PropertyDef("origin"),)),
+    RelationshipType(
+        "ABOUT",
+        "Item",
+        "Topic",
+        (
+            PropertyDef("strength", "float", required=True, low=0.0, high=100.0),
+            PropertyDef("origin"),
+        ),
+    ),
+    RelationshipType(
+        "BELONGS_TO",
+        "Item",
+        "Genre",
+        (
+            PropertyDef("strength", "float", required=True, low=0.0, high=100.0),
+            PropertyDef("origin"),
+        ),
+    ),
     RelationshipType("PUBLISHED_BY", "Resource", "Resource"),
     RelationshipType("RELATED_TO", "Topic", "Topic", (PropertyDef("origin"),)),
     RelationshipType("INTERESTED_IN", "Person", "Topic", (PropertyDef("origin"),)),
@@ -238,6 +286,25 @@ RELATIONSHIP_TYPES: tuple[RelationshipType, ...] = tuple(
         ),
     ),
     RelationshipType("SAVED", "Person", "Place"),
+    RelationshipType(
+        "CONTAINS",
+        "Resource",
+        "Item",
+        (
+            PropertyDef("dateAdded", "date"),
+            PropertyDef("quantity", "int"),
+        ),
+    ),
+    RelationshipType(
+        "PURCHASED",
+        "Person",
+        "Item",
+        (
+            PropertyDef("count", "int"),
+            PropertyDef("first", "date"),
+            PropertyDef("last", "date"),
+        ),
+    ),
 )
 
 
@@ -301,6 +368,63 @@ class Ontology:
         lines.append(f"{len(self.node_types)} node types, {len(self.relationship_types)} relationships")
         lines.append("* = required")
         return "\n".join(lines)
+
+
+def ontology_to_dict(ontology: Ontology) -> dict:
+    """Return the JSON-compatible representation stored in ontology.json."""
+    return {
+        "nodes": [
+            {"name": node_type.name, "properties": [vars(prop) for prop in node_type.properties]}
+            for node_type in ontology.node_types
+        ],
+        "relationships": [
+            {
+                "name": relationship.name,
+                "source": relationship.source,
+                "target": relationship.target,
+                "properties": [vars(prop) for prop in relationship.properties],
+            }
+            for relationship in ontology.relationship_types
+        ],
+    }
+
+
+def ontology_from_dict(data: dict) -> Ontology:
+    """Build an Ontology from the representation used in ontology.json."""
+    def prop_def(value):
+        fields = dict(value)
+        fields["choices"] = tuple(fields.get("choices", ()))
+        return PropertyDef(**fields)
+
+    return Ontology(
+        tuple(
+            NodeType(node["name"], tuple(prop_def(prop) for prop in node.get("properties", ())))
+            for node in data["nodes"]
+        ),
+        tuple(
+            RelationshipType(
+                relationship["name"],
+                relationship["source"],
+                relationship["target"],
+                tuple(prop_def(prop) for prop in relationship.get("properties", ())),
+            )
+            for relationship in data["relationships"]
+        ),
+    )
+
+
+def load_ontology(path) -> Ontology:
+    """Read an ontology JSON file."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return ontology_from_dict(data)
+
+
+def save_ontology(ontology: Ontology, path) -> None:
+    """Write an ontology JSON file, creating its folder when needed."""
+    content = json.dumps(ontology_to_dict(ontology), indent=2) + "\n"
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
 
 
 def build_ontology() -> Ontology:

@@ -8,6 +8,11 @@ data/*.db-journal
 data/*.sqlite
 data/*.sqlite3
 data/settings.json
+data/account_bridge.json
+data/account_bridge.json.tmp
+
+# Extension release packages
+dist/
 
 # Old backups
 logs/

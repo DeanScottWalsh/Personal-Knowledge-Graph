@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Runner fixture — synthetic sign-in</title>
+</head>
+<body data-runner-page="signin" data-runner-state="sign_in">
+  <main>
+    <h1>Synthetic sign-in step</h1>
+    <p>This is not a real login and asks for no credentials. It exists only to test pause/resume.</p>
+    <p><button id="simulate-signin" type="button">Simulate sign-in</button></p>
+    <p id="signed-in-note" hidden>The synthetic sign-in step is complete.</p>
+    <p><a id="continue-link" data-runner-next hidden href="final.html">Continue to the final page</a></p>
+  </main>
+  <script>
+    const button = document.getElementById("simulate-signin");
+    button.addEventListener("click", () => {
+      document.body.dataset.runnerState = "ready";
+      button.hidden = true;
+      document.getElementById("signed-in-note").hidden = false;
+      document.getElementById("continue-link").hidden = false;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Account import runner — Graph Knowledge</title>
+  <link rel="stylesheet" href="runner.css">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="title-block">
+        <div class="brand-mark" aria-hidden="true">GK</div>
+        <div>
+          <h1>Account import runner</h1>
+          <p>Visible browser runs into your local Graph Knowledge app.</p>
+        </div>
+      </div>
+      <span id="run-status" class="pill" data-state="idle">Idle</span>
+    </header>
+
+    <main>
+      <section class="card connection-card" aria-labelledby="connection-heading">
+        <div class="row-between">
+          <div>
+            <h2 id="connection-heading">App connection</h2>
+            <p id="connection-status" class="muted">Checking the saved pairing...</p>
+          </div>
+          <span id="connection-pill" class="pill" data-state="checking">Checking</span>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="flow-heading">
+        <div class="row-between align-start">
+          <div class="flow-picker">
+            <h2 id="flow-heading">Choose a flow</h2>
+            <div id="flow-options" class="flow-options" role="radiogroup" aria-labelledby="flow-heading"></div>
+            <h3 id="flow-label" class="flow-title"></h3>
+            <p id="flow-description" class="muted"></p>
+            <p id="flow-note" class="note"></p>
+          </div>
+        </div>
+
+        <div class="controls" role="group" aria-label="Run controls">
+          <button id="start-button" class="button primary" type="button">Start</button>
+          <button id="pause-button" class="button" type="button" disabled>Pause</button>
+          <button id="resume-button" class="button" type="button" disabled>Resume</button>
+          <button id="resume-all-button" class="button" type="button" hidden>Get all remaining pages</button>
+          <button id="stop-button" class="button danger-outline" type="button" disabled>Stop</button>
+        </div>
+
+        <div id="pause-banner" class="pause-banner" role="alert" hidden>
+          <div class="pause-icon" aria-hidden="true">!</div>
+          <div>
+            <strong id="pause-title">Paused</strong>
+            <p id="pause-message"></p>
+          </div>
+        </div>
+      </section>
+
+      <div class="two-column">
+        <section class="card" aria-labelledby="progress-heading">
+          <div class="row-between">
+            <h2 id="progress-heading">Progress</h2>
+            <span id="progress-pages" class="muted small">0 pages</span>
+          </div>
+          <p id="progress-message" class="progress-message">Ready.</p>
+          <div class="metrics">
+            <div><span class="metric-label">Pages visited</span><strong id="pages-visited">0</strong></div>
+            <div><span class="metric-label">Records read</span><strong id="records-read">0</strong></div>
+          </div>
+          <h3 class="log-title">Run log</h3>
+          <ol id="log-list" class="log-list" aria-live="polite"></ol>
+        </section>
+
+        <section id="result-card" class="card result-card" aria-labelledby="result-heading" hidden>
+          <div class="row-between">
+            <h2 id="result-heading">Coverage result</h2>
+            <span id="result-status" class="pill" data-status="complete">Complete</span>
+          </div>
+          <dl class="result-grid">
+            <div><dt>Flow</dt><dd id="result-flow"></dd></div>
+            <div><dt>Coverage status</dt><dd id="result-coverage-status"></dd></div>
+            <div><dt>Stop reason</dt><dd id="result-stop-reason"></dd></div>
+            <div><dt>Warnings</dt><dd id="result-warnings"></dd></div>
+            <div><dt>Resources</dt><dd id="result-resources"></dd></div>
+            <div><dt>Interactions</dt><dd id="result-interactions"></dd></div>
+            <div><dt>Started</dt><dd id="result-started"></dd></div>
+            <div><dt>Finished</dt><dd id="result-finished"></dd></div>
+          </dl>
+          <details class="coverage-details">
+            <summary>Coverage JSON</summary>
+            <pre id="coverage-json"></pre>
+          </details>
+        </section>
+      </div>
+
+      <section id="delivery-card" class="card delivery-card" aria-labelledby="delivery-heading" hidden>
+        <div class="row-between">
+          <h2 id="delivery-heading">Send to app</h2>
+          <span id="delivery-pill" class="pill" data-state="idle">Not sent</span>
+        </div>
+        <p id="delivery-message" class="muted"></p>
+        <div class="controls delivery-controls">
+          <button id="retry-delivery-button" class="button" type="button" hidden>Retry send</button>
+          <button id="save-batch-button" class="button" type="button" hidden>Save batch file</button>
+        </div>
+      </section>
+
+      <p class="privacy-note">
+        The Netflix history and ratings flow reads only pages for the profile you confirm; the
+        Amazon orders flow reads only your Amazon.co.uk order-history pages; the Prime Video flow
+        reads only the watch history of the Prime Video profile you confirm; and the Amazon lists
+        flow reads only standard wishlist pages (Alexa lists are skipped). Each sends a validated
+        batch to the local app for review. Developer test flows open only local harmless pages.
+        The extension does not read passwords, cookies, browsing history or network traffic and
+        never collects in the background.
+      </p>
+    </main>
+  </div>
+  <script type="module" src="runner.js"></script>
+</body>
+</html>

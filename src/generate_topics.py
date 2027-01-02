@@ -130,6 +130,7 @@ DIRECT_TYPES = {
     "movie": ("movie", True),
     "bookmark": ("bookmark", False),
     "youTubeVideo": ("video", True),
+    "video": ("video", True),
     "channel": ("channel", True),
 }
 TEXT_CONTENT_KINDS = ("notes", "pdf", "chat")
@@ -256,6 +257,36 @@ GENRE_LEXICON = {
     "Western": ("western film", "western movie"),
 }
 
+# Netflix assigns catalogue-style labels such as "Sitcoms", "Sci-Fi Series",
+# "Action & Adventure Series" and "Romantic Comedies". An imported Resource may
+# carry those raw labels in its `genres` list. Each raw label is matched against
+# this controlled alias vocabulary and then contributes evidence for only the
+# canonical genre names above; unknown labels (for example "Surreal") remain stored
+# on the resource but do not create new Genre nodes.
+SOURCE_GENRE_CUES = {
+    "Action": ("action",),
+    "Adventure": ("adventure",),
+    "Animation": ("animation", "animated", "cartoon", "cartoons"),
+    "Anime": ("anime",),
+    "Biography": ("biography", "biographical", "biopic", "biopics"),
+    "Comedy": ("comedy", "comedies", "sitcom", "sitcoms", "stand-up", "stand up"),
+    "Crime": ("crime", "crimes"),
+    "Documentary": ("documentary", "documentaries", "docuseries"),
+    "Drama": ("drama", "dramas"),
+    "Fantasy": ("fantasy", "fantasies"),
+    "Horror": ("horror",),
+    "Music": ("music", "musical", "musicals", "concert", "concerts"),
+    "Mystery": ("mystery", "mysteries"),
+    "Romance": (
+        "romance", "romantic", "romantic comedy", "romantic comedies", "rom-com", "rom com",
+    ),
+    "Science Fiction": ("science fiction", "sci-fi", "sci fi", "scifi"),
+    "Sport": ("sport", "sports"),
+    "Thriller": ("thriller", "thrillers", "suspense"),
+    "War": ("war", "wars", "military"),
+    "Western": ("western", "westerns"),
+}
+
 STOPWORDS = set("""
 a an the and or but if then than so as at by for from in into of on onto to with within
 without over under about above below between after before during while is are was were be
@@ -343,6 +374,56 @@ def _norm_key(text):
     """Lower-case key with punctuation and spacing removed, for name comparisons."""
     text = unicodedata.normalize("NFKC", str(text)).casefold()
     return " ".join(_NON_WORD.findall(text))
+
+
+def suggestion_identity(kind, name):
+    """Return a stable settings key for a rejected suggestion kind/name."""
+    kind_text = str(kind or "").strip()
+    name_text = str(name or "").strip()
+    if kind_text == "Related Topic":
+        parts = [part.strip() for part in name_text.split(" <-> ", 1)]
+        if len(parts) == 2:
+            left, right = sorted((_norm_key(parts[0]), _norm_key(parts[1])))
+            return f"related:{left}|{right}"
+        return f"related:{_norm_key(name_text)}"
+    return f"{kind_text.casefold()}:{_norm_key(name_text)}"
+
+
+def suggestion_identity_for_entry(entry):
+    if not isinstance(entry, dict):
+        return ""
+    kind = entry.get("kind")
+    if kind not in ("Topic", "Genre", "Related Topic"):
+        return ""
+    identity = entry.get("identity")
+    if isinstance(identity, str) and identity.strip():
+        return identity.strip()
+    return suggestion_identity(kind, entry.get("name") or "")
+
+
+def rejected_suggestion_keys(settings):
+    raw = settings.get("rejected_suggestions") if isinstance(settings, dict) else None
+    keys = set()
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                identity = item.get("key")
+                if not isinstance(identity, str) or not identity.strip():
+                    kind = item.get("kind")
+                    name = item.get("name")
+                    if kind in ("Topic", "Genre", "Related Topic") and isinstance(name, str) and name.strip():
+                        identity = suggestion_identity(kind, name)
+                    else:
+                        identity = ""
+                if identity and not identity.endswith(":"):
+                    keys.add(identity.strip())
+            elif isinstance(item, str) and item.strip():
+                keys.add(item.strip())
+    elif isinstance(raw, dict):
+        for key, value in raw.items():
+            if value and isinstance(key, str) and key.strip():
+                keys.add(key.strip())
+    return keys
 
 
 def _cue_key(text):
@@ -807,6 +888,8 @@ class Item:
     title: str
     text: str
     weight: float
+    node_label: str = "Resource"
+    source_topics: tuple[str, ...] = ()
     entertainment: bool = False
     description_chars: int = 0
     search_count: int = 0
@@ -816,6 +899,7 @@ class Item:
     channel: str = ""
     folder_leaf: str = ""
     search_context: str = ""
+    source_genres: tuple[str, ...] = ()
     group_key: str = ""
     group_size: int = 0
     visits: int = 0
@@ -1069,9 +1153,15 @@ def _evidence_breakdown(items, searches=0, articles=0, seed_kinds=()):
     counts = Counter(item.kind for item in items if item.kind not in ("search", "article"))
     parts = []
     for kind, count in counts.items():
-        singular, plural = KIND_NOUNS.get(kind, (kind, kind + "s"))
-        phrase = f"{count} {singular if count == 1 else plural}"
         kind_items = [item for item in items if item.kind == kind]
+        if kind == "video" and kind_items and not all(
+            item.resource_type == "youTubeVideo" for item in kind_items
+        ):
+            # Generic streaming/video Resources are not YouTube videos.
+            singular, plural = ("video", "videos")
+        else:
+            singular, plural = KIND_NOUNS.get(kind, (kind, kind + "s"))
+        phrase = f"{count} {singular if count == 1 else plural}"
         if kind == "video":
             liked = sum(1 for item in kind_items if item.likes > 0)
             watches = sum(item.watch_count for item in kind_items)
@@ -1211,7 +1301,10 @@ def _collect_suggestions(proposal):
     def add(key, kind, name, is_new):
         if key in entries:
             return
-        entries[key] = {"key": key, "kind": kind, "name": name, "new": is_new, "links": 0}
+        entries[key] = {
+            "key": key, "kind": kind, "name": name, "new": is_new, "links": 0,
+            "identity": suggestion_identity(kind, name),
+        }
         order.append(key)
 
     for spec in proposal.new_nodes:
@@ -1237,10 +1330,12 @@ def _collect_suggestions(proposal):
             continue
         source_title = titles.get(rel["source"], rel["source"])
         target_title = titles.get(rel["target"], rel["target"])
+        related_name = f"{source_title} <-> {target_title}"
         entries[key] = {
             "key": key, "kind": "Related Topic", "new": False, "links": 0,
-            "name": f"{source_title} <-> {target_title}",
-            "label": f"Related Topic: {source_title} <-> {target_title}",
+            "name": related_name,
+            "label": f"Related Topic: {related_name}",
+            "identity": suggestion_identity("Related Topic", related_name),
         }
         order.append(key)
     if proposal.deletions:
@@ -1374,6 +1469,31 @@ def _allowed_rel_props(ontology, rel_type, source_label, target_label):
 
 # Resource evidence --------------------------------------------------------------------------
 
+BOOK_GENERIC_CATEGORY_KEYS = {
+    "book", "books", "kindle", "kindle store", "kindle ebooks", "kindle books",
+    "kindle edition", "audible", "audible books originals", "university textbooks",
+    "textbooks", "english", "general", "other", "unknown", "new", "used",
+    "print replica",
+}
+
+
+def _book_topic_labels(categories):
+    """Return the deepest meaningful subject category for an Item book path."""
+    label = ""
+    for raw in categories if isinstance(categories, list) else ():
+        if not isinstance(raw, str):
+            continue
+        cleaned = clean_title(raw)
+        if not cleaned:
+            continue
+        if _norm_key(cleaned) in BOOK_GENERIC_CATEGORY_KEYS:
+            continue
+        toks = tokens(cleaned)
+        if not toks or _phrase_is_generic(toks):
+            continue
+        label = cleaned
+    return (label,) if label else ()
+
 
 def _source_weight(kind, description, interaction_kinds, follows, watch_count=0):
     if kind in ("notes", "pdf"):
@@ -1412,19 +1532,25 @@ def _collect_items(nodes, relationships, stats):
         if rel["type"] == "INTERACTION":
             kind = str(rel["props"].get("kind") or "").strip()
             interactions[rel["target"]][kind].append(rel["props"])
+        elif rel["type"] == "PURCHASED":
+            interactions[rel["target"]]["purchased"].append(rel["props"])
         elif rel["type"] == "FOLLOWS":
             follows[rel["target"]].append(rel["props"])
 
     resource_type = {}
+    book_item_ids = set()
     channel_name_by_id = {}
     for node in nodes:
-        if "Resource" not in node["labels"]:
-            continue
         props = node["props"]
-        rtype = str(props.get("type") or "").strip()
-        resource_type[node["id"]] = rtype
-        if rtype == "channel":
-            channel_name_by_id[node["id"]] = clean_title(props.get("name") or "")
+        labels = node.get("labels", ())
+        if "Resource" in labels:
+            rtype = str(props.get("type") or "").strip()
+            resource_type[node["id"]] = rtype
+            if rtype == "channel":
+                channel_name_by_id[node["id"]] = clean_title(props.get("name") or "")
+        elif "Item" in labels and str(props.get("type") or "").strip() == "book":
+            resource_type[node["id"]] = "book"
+            book_item_ids.add(node["id"])
 
     # A video belongs to a channel through a channel/video relationship or a channel property.
     channel_of = {}
@@ -1581,7 +1707,8 @@ def _collect_items(nodes, relationships, stats):
 
     items = []
     for node in nodes:
-        if "Resource" not in node["labels"]:
+        is_book_item = node["id"] in book_item_ids
+        if "Resource" not in node["labels"] and not is_book_item:
             continue
         rtype = resource_type.get(node["id"])
         if rtype == HISTORY_TYPE:
@@ -1631,6 +1758,14 @@ def _collect_items(nodes, relationships, stats):
         channel = ""
         folder_leaf = ""
         search_context = normalize_text(props.get("searchContext") or "").strip()
+        raw_categories = props.get("categories")
+        raw_genres = raw_categories if is_book_item else props.get("genres")
+        source_genres = tuple(
+            clean_title(genre)
+            for genre in (raw_genres if isinstance(raw_genres, list) else ())
+            if isinstance(genre, str) and genre.strip()
+        )
+        source_topics = _book_topic_labels(raw_categories) if is_book_item else ()
         group_key = ""
         visits = 0
         days = 0
@@ -1695,6 +1830,20 @@ def _collect_items(nodes, relationships, stats):
             channel_watches = max([_to_int(entry.get("watchCount")) for entry in follow_props] or [0])
             follow_dates = [str(entry.get("lastWatched") or "")[:10] for entry in follow_props if entry.get("lastWatched")]
             last_date = max(follow_dates) if follow_dates else ""
+        elif kind == "book":
+            embed_text = normalize_text(name)
+            purchased_dates = []
+            for purchase in interactions.get(node["id"], {}).get("purchased", []):
+                for field in ("last", "first", "date"):
+                    value = str(purchase.get(field) or "").strip()
+                    if value:
+                        purchased_dates.append(value[:10])
+            last_date = (
+                max(purchased_dates) if purchased_dates else ""
+                or str(props.get("publishedDate") or "")[:10]
+                or str(props.get("savedDate") or "")[:10]
+                or str(props.get("lastVisited") or "")[:10]
+            )
         else:
             embed_text = normalize_text(name)
             last_date = (
@@ -1702,12 +1851,17 @@ def _collect_items(nodes, relationships, stats):
                 or str(props.get("savedDate") or "")[:10]
                 or str(props.get("lastVisited") or "")[:10]
             )
+        if source_genres and kind in ENTERTAINMENT_KINDS:
+            embed_text = normalize_text(f"{embed_text}. Genres: {', '.join(source_genres)}")
         items.append(Item(
             node_id=node["id"], resource_type=rtype, kind=kind, title=name,
-            text=embed_text, weight=weight, entertainment=entertainment,
+            text=embed_text, weight=weight,
+            node_label="Item" if is_book_item else "Resource",
+            source_topics=source_topics, entertainment=entertainment,
             description_chars=description_chars, full_text=full_text, nameable=nameable,
             domain=domain, channel=channel, folder_leaf=folder_leaf,
-            search_context=search_context, group_key=group_key, visits=visits, days=days,
+            search_context=search_context, source_genres=source_genres,
+            group_key=group_key, visits=visits, days=days,
             likes=likes, watch_count=watch_count, channel_watches=channel_watches,
             last_date=last_date,
         ))
@@ -1830,6 +1984,21 @@ def _cue_matches(title):
             matches.append((canonical, confidence))
     matches.sort(key=lambda pair: (-pair[1], pair[0]))
     return matches[:2]
+
+
+def _source_genre_matches(genres):
+    """Map explicit source genre labels to canonical controlled genres."""
+    matches = {}
+    for raw_genre in genres or ():
+        text = _cue_key(clean_title(str(raw_genre)))
+        if not text.strip():
+            continue
+        for canonical, cues in SOURCE_GENRE_CUES.items():
+            if _phrase_in(_norm_key(canonical), text) or any(
+                _phrase_in(_norm_key(cue), text) for cue in cues
+            ):
+                matches[canonical] = 1.0
+    return sorted(matches.items())
 
 
 # Report -------------------------------------------------------------------------------------
@@ -2087,6 +2256,11 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
 
     # Every text that will be compared is embedded in batches through the cache.
     texts = [item.text for item in items]
+    for item in items:
+        for label in item.source_topics:
+            normalised_label = normalize_text(label)
+            if normalised_label and normalised_label not in texts:
+                texts.append(normalised_label)
     texts += [normalised for _, _, normalised in existing_topics]
     texts += [normalised for _, _, normalised in existing_genres]
     texts += [normalize_text(canonical) for canonical in GENRE_LEXICON]
@@ -2119,6 +2293,8 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
     new_nodes = []
     new_topic_count = 0
     new_genre_count = 0
+    feedback_profiles = {}
+    evidence_by_key = {}
     genre_nodes = {}
     canonical_vectors = {canonical: vectors[normalize_text(canonical)] for canonical in GENRE_LEXICON}
     canonical_by_norm = {_norm_key(canonical): canonical for canonical in GENRE_LEXICON}
@@ -2144,6 +2320,34 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
         titles[ref] = str(props.get("name", ref))
         return ref
 
+    def existing_topic_for(name):
+        name_key = _norm_key(name)
+        name_tokens = set(tokens(name))
+        for tid, topic_name, _ in existing_topics:
+            if _norm_key(topic_name) == name_key:
+                return tid
+        # A short subtopic or near-variant of an existing topic ("Graph" for "Graph
+        # Knowledgebases", "Skeptical Spirituality" for "Spirituality") belongs to that
+        # topic rather than becoming a near duplicate.
+        if name_tokens and len(name_tokens) <= 3:
+            for tid, topic_name, _ in existing_topics:
+                topic_tokens = set(tokens(topic_name))
+                if not topic_tokens:
+                    continue
+                if name_tokens < topic_tokens and len(name_tokens) <= 2:
+                    return tid
+                if topic_tokens < name_tokens and len(topic_tokens) <= 2:
+                    return tid
+        name_vector = vectors.get(normalize_text(name))
+        if name_vector is None:
+            return None
+        best_id, best_sim = None, -1.0
+        for tid, topic_name, normalised in existing_topics:
+            similarity = _dot(name_vector, vectors[normalised])
+            if similarity > best_sim:
+                best_id, best_sim = tid, similarity
+        return best_id if best_id is not None and best_sim >= EXISTING_TOPIC_NAME_SIM else None
+
     for canonical in GENRE_LEXICON:
         target = existing_genre_for(canonical)
         if target is not None:
@@ -2153,7 +2357,12 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
     for item in items:
         if item.kind not in ENTERTAINMENT_KINDS:
             continue
+        item_matches = {}
         for canonical, confidence in _cue_matches(item.title):
+            item_matches[canonical] = max(item_matches.get(canonical, 0.0), confidence)
+        for canonical, confidence in _source_genre_matches(item.source_genres):
+            item_matches[canonical] = max(item_matches.get(canonical, 0.0), confidence)
+        for canonical, confidence in sorted(item_matches.items(), key=lambda pair: (-pair[1], pair[0])):
             genre_evidence[canonical].append((item, confidence))
 
     def genre_link_strengths(evidence, use_similarity=False):
@@ -2195,6 +2404,44 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
             new_genre_count += 1
         for item, strength in linked:
             _add_desired(desired, item.node_id, "BELONGS_TO", target, strength)
+
+    # -- 2b. Book subject labels from Item categories ---------------------------------
+    book_topic_targets = {}
+    for item in items:
+        if item.kind != "book" or not item.source_topics:
+            continue
+        for raw_label in item.source_topics:
+            label = clean_title(raw_label)
+            if not label:
+                continue
+            if _cue_matches(label) or _source_genre_matches([label]):
+                continue
+            if _is_negative(label, negatives):
+                stats["skipped_negative_preference"] += 1
+                continue
+            norm = _norm_key(label)
+            target = book_topic_targets.get(norm)
+            if target is None:
+                target = existing_topic_for(label)
+                if target is None:
+                    if new_topic_count >= MAX_NEW_TOPICS:
+                        stats["skipped_topic_cap"] += 1
+                        continue
+                    props = {"name": label}
+                    if "description" in topic_prop_names:
+                        props["description"] = f"Inferred from a book category label ({label})."
+                    if "origin" in topic_prop_names:
+                        props["origin"] = "generated"
+                    target = create_ref(("Topic",), props)
+                    new_topic_count += 1
+                    existing_topic_norms.add(norm)
+                    evidence_by_key[target] = f"1 book category label ({label})"
+                book_topic_targets[norm] = target
+            strength = _strength(0.95, item.weight)
+            if strength >= STRENGTH_FLOOR:
+                _add_desired(desired, item.node_id, "ABOUT", target, strength)
+                matched_existing[item.node_id] = target
+                feedback_profiles.setdefault(target, _profile_from_items([item]))
 
     # -- 3. Cluster the unmatched direct resources, searches and headlines ----------
     _notify(progress, "Grouping resources by meaning...")
@@ -2420,34 +2667,6 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
                 best, best_sim = canonical, similarity
         return best if best_sim >= GENRE_NAME_SIM else None
 
-    def existing_topic_for(name):
-        name_key = _norm_key(name)
-        name_tokens = set(tokens(name))
-        for tid, topic_name, _ in existing_topics:
-            if _norm_key(topic_name) == name_key:
-                return tid
-        # A short subtopic or near-variant of an existing topic ("Graph" for "Graph
-        # Knowledgebases", "Skeptical Spirituality" for "Spirituality") belongs to that
-        # topic rather than becoming a near duplicate.
-        if name_tokens and len(name_tokens) <= 3:
-            for tid, topic_name, _ in existing_topics:
-                topic_tokens = set(tokens(topic_name))
-                if not topic_tokens:
-                    continue
-                if name_tokens < topic_tokens and len(name_tokens) <= 2:
-                    return tid
-                if topic_tokens < name_tokens and len(topic_tokens) <= 2:
-                    return tid
-        name_vector = vectors.get(normalize_text(name))
-        if name_vector is None:
-            return None
-        best_id, best_sim = None, -1.0
-        for tid, topic_name, normalised in existing_topics:
-            similarity = _dot(name_vector, vectors[normalised])
-            if similarity > best_sim:
-                best_id, best_sim = tid, similarity
-        return best_id if best_id is not None and best_sim >= EXISTING_TOPIC_NAME_SIM else None
-
     def linked_for(direct_ev):
         linked = []
         for item, sim in direct_ev:
@@ -2456,8 +2675,6 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
                 linked.append((item, strength))
         return linked
 
-    feedback_profiles = {}
-    evidence_by_key = {}
     seed_kinds_by_target = defaultdict(set)
     new_topic_candidates = []
     # 3a/3b. Genres from entertainment-only clusters and links to existing topics are
@@ -2533,7 +2750,7 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
 
     def select_new_topic(candidate):
         nonlocal note_led_selected
-        if len(selected) >= MAX_NEW_TOPICS:
+        if len(selected) + new_topic_count >= MAX_NEW_TOPICS:
             stats["skipped_topic_cap"] += 1
             return False
         name_key = _norm_key(candidate["name"])
@@ -2560,7 +2777,7 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
 
     if len(selected) < MAX_NEW_TOPICS and note_led_skipped:
         for candidate in note_led_skipped:
-            if len(selected) >= MAX_NEW_TOPICS:
+            if len(selected) + new_topic_count >= MAX_NEW_TOPICS:
                 stats["skipped_topic_cap"] += 1
                 continue
             if select_new_topic(candidate):
@@ -2733,7 +2950,7 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
     topic_resources = defaultdict(set)
     for rel in relationships:
         if rel["type"] == "ABOUT" and rel["target"] in existing_topic_ids:
-            if "Resource" in labels_by_id.get(rel["source"], ()):
+            if {"Resource", "Item"} & set(labels_by_id.get(rel["source"], ())):
                 topic_resources[rel["target"]].add(rel["source"])
     for source, rel_type, target in final_desired:
         if rel_type == "ABOUT" and target in existing_topic_ids:
@@ -2783,10 +3000,13 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
     proposal = Proposal(stats=dict(stats), skipped={}, deletions=deletions, deletion_stats=deletion_stats)
     for (source, rel_type, target), strength in final_desired.items():
         target_labels = labels_by_id.get(target, ())
+        source_labels = labels_by_id.get(source, ())
         if rel_type == "ABOUT":
-            source_label, target_label = "Resource", "Topic"
+            source_label = "Item" if "Item" in source_labels else "Resource"
+            target_label = "Topic"
         elif rel_type == "BELONGS_TO":
-            source_label, target_label = "Resource", "Genre"
+            source_label = "Item" if "Item" in source_labels else "Resource"
+            target_label = "Genre"
         else:
             source_label = "Person"
             target_label = "Genre" if "Genre" in target_labels else "Topic"
@@ -2876,6 +3096,22 @@ def propose(nodes, relationships, ontology, settings, embedder=None, cache=None,
     proposal.feedback_profiles = dict(feedback_profiles)
     proposal.suggestions = _collect_suggestions(proposal)
     proposal.report = _render_report(proposal, titles)
+
+    rejected = rejected_suggestion_keys(settings)
+    if rejected:
+        rejected_entries = [
+            entry for entry in proposal.suggestions
+            if suggestion_identity_for_entry(entry) in rejected
+        ]
+        removed_rejected = 0
+        for entry in rejected_entries:
+            if remove_suggestion(proposal, entry["key"]):
+                removed_rejected += 1
+        if removed_rejected:
+            proposal.stats["skipped_rejected_suggestion"] = removed_rejected
+            proposal.skipped["suggestion was previously rejected"] = removed_rejected
+            proposal.suggestions = _collect_suggestions(proposal)
+            proposal.report = _render_report(proposal, titles)
     return proposal
 
 

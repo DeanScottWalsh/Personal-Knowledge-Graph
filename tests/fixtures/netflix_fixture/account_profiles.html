@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Netflix fixture — profiles</title>
+</head>
+<body>
+  <main>
+    <h1>Profiles</h1>
+    <p>Choose the synthetic profile. Only Synthetic Profile opens a fixture history.</p>
+    <button type="button"
+            data-uia="menu-card+account-profiles-page+profiles-menu-card+Other Profile"
+            aria-label="Other Profile">Other Profile</button>
+    <button type="button"
+            data-uia="menu-card+account-profiles-page+profiles-menu-card+Synthetic Profile"
+            aria-label="Synthetic Profile">Synthetic Profile — Now watching</button>
+  </main>
+  <script>
+    for (const button of document.querySelectorAll(
+      'button[data-uia^="menu-card+account-profiles-page+profiles-menu-card+"]'
+    )) {
+      button.addEventListener("click", () => {
+        if (button.getAttribute("aria-label") === "Synthetic Profile") {
+          location.href = "/settings/token-synthetic";
+        } else {
+          document.body.dataset.wrongProfileClicked = "true";
+        }
+      });
+    }
+  </script>
+</body>
+</html>

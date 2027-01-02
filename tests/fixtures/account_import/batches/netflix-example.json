@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "batchId": "example-netflix-0001",
+  "source": "netflix",
+  "collectedAt": "2027-01-01T10:00:00Z",
+  "context": {
+    "profile": "Synthetic Profile"
+  },
+  "flows": [
+    {
+      "flow": "netflix.viewing_history",
+      "status": "complete",
+      "resources": [
+        {
+          "key": "title:80000001",
+          "type": "movie",
+          "name": "Synthetic Movie",
+          "url": "https://www.netflix.com/title/80000001"
+        },
+        {
+          "key": "title:80000002",
+          "type": "series",
+          "name": "Synthetic Series",
+          "url": "https://www.netflix.com/title/80000002"
+        },
+        {
+          "key": "title:80000003",
+          "type": "episode",
+          "name": "Synthetic Episode",
+          "url": "https://www.netflix.com/title/80000003",
+          "partOf": "title:80000002"
+        }
+      ],
+      "interactions": [
+        {
+          "resource": "title:80000001",
+          "kind": "watched",
+          "count": 2,
+          "first": "2026-01-01",
+          "last": "2026-01-02"
+        },
+        {
+          "resource": "title:80000003",
+          "kind": "watched",
+          "count": 1,
+          "first": "2026-01-03",
+          "last": "2026-01-03"
+        }
+      ]
+    },
+    {
+      "flow": "netflix.ratings",
+      "status": "complete",
+      "resources": [
+        {
+          "key": "title:80000001",
+          "type": "movie",
+          "name": "Synthetic Movie",
+          "url": "https://www.netflix.com/title/80000001"
+        },
+        {
+          "key": "title:80000002",
+          "type": "series",
+          "name": "Synthetic Series",
+          "url": "https://www.netflix.com/title/80000002"
+        }
+      ],
+      "interactions": [
+        {
+          "resource": "title:80000001",
+          "kind": "rated",
+          "rating": "thumbsUp",
+          "date": "2026-01-04"
+        }
+      ]
+    }
+  ]
+}

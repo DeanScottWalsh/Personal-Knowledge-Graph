@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <title>Prime Video: Account &amp; Settings</title>
+  <style>
+    body { min-height: 1800px; margin: 0; font-family: sans-serif; }
+    [data-testid="infinite-scroll-trigger"] { height: 0; margin-top: 1200px; }
+  </style>
+</head>
+<body>
+<header>
+  <button type="button" aria-label="Profile, Settings, and Account" aria-expanded="false"
+          data-testid="pv-nav-account-and-profiles-dropdown-trigger"></button>
+  <div data-testid="pv-nav-account-and-profiles-dropdown">
+    <span data-testid="active-profile-Synthetic%20Profile" aria-hidden="true"></span>
+    <button type="button" data-testid="pv-nav-change-profile-amzn1.actor.person.oid.OTHERPROFILE">Other Profile</button>
+    <a data-testid="pv-nav-settings" href="/gp/video/settings?ref_=fixture">Account &amp; Settings</a>
+  </div>
+</header>
+
+<main>
+  <h1>Watch History</h1>
+  <div data-testid="activity-history-items">
+    <div>Watch History</div>
+    <ul id="history-groups"></ul>
+    <div data-testid="infinite-scroll-trigger"></div>
+  </div>
+</main>
+
+<script>
+  const groups = document.getElementById("history-groups");
+  const trigger = document.querySelector('[data-testid="infinite-scroll-trigger"]');
+  window.__deleted = 0;
+
+  function addItem(groupList, item) {
+    const rowLi = document.createElement("li");
+    const row = document.createElement("div");
+    row.setAttribute("data-testid", "activity-history-item");
+
+    const imageLink = document.createElement("a");
+    imageLink.href = `/gp/video/detail/${item.gti}?ref_=atv_set_wh_dp`;
+    const image = document.createElement("img");
+    image.alt = item.title;
+    image.src = "synthetic.jpg";
+    imageLink.append(image);
+
+    const titleLink = document.createElement("a");
+    titleLink.href = `/gp/video/detail/${item.gti}?ref_=atv_set_wh_dp`;
+    titleLink.textContent = item.title;
+
+    row.append(imageLink, titleLink);
+    if (item.series) {
+      const badge = document.createElement("div");
+      badge.setAttribute("data-testid", `wh-episodes-watched-${item.gti}`);
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.id = `season-${item.gti}-${Math.random().toString(36).slice(2)}`;
+      const label = document.createElement("label");
+      label.htmlFor = checkbox.id;
+      label.textContent = item.badgeText || "Episodes watched";
+      badge.append(checkbox, label);
+      row.append(badge);
+      checkbox.addEventListener("click", () => {
+        if (rowLi.querySelector("ul.expanded-episodes")) return;
+        window.setTimeout(() => {
+          const list = document.createElement("ul");
+          list.className = "expanded-episodes";
+          const count = item.episodeCount || 1;
+          for (let index = 0; index < count; index += 1) {
+            const episode = document.createElement("li");
+            const episodeRow = document.createElement("div");
+            episodeRow.setAttribute("data-testid", "activity-history-item-episode");
+            episodeRow.textContent = `Synthetic Episode ${index + 1}`;
+            episode.append(episodeRow);
+            list.append(episode);
+          }
+          rowLi.append(list);
+        }, 120);
+      });
+    }
+    const form = document.createElement("form");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("aria-label", `Delete ${item.title} from Watch History`);
+    button.textContent = item.series ? "Delete episodes from Watch History" : "Delete movie from Watch History";
+    button.addEventListener("click", () => {
+      window.__deleted += 1;
+      rowLi.remove();
+    });
+    form.append(button);
+    row.append(form);
+    rowLi.append(row);
+    groupList.append(rowLi);
+  }
+
+  function addGroup(dateText, items) {
+    const groupLi = document.createElement("li");
+    const date = document.createElement("div");
+    date.setAttribute("data-testid", `wh-date-${dateText}`);
+    const heading = document.createElement("h3");
+    heading.textContent = dateText;
+    date.append(heading);
+    const list = document.createElement("ul");
+    items.forEach((item) => addItem(list, item));
+    groupLi.append(date, list);
+    groups.append(groupLi);
+  }
+
+  addGroup("31 December 2026", [
+    {
+      gti: "10000000000000000000000001",
+      title: "Synthetic Prime Film One",
+    },
+    {
+      gti: "10000000000000000000000002",
+      title: "Synthetic Prime Series - Season 1",
+      series: true,
+      episodeCount: 2,
+    },
+  ]);
+  addGroup("30 December 2026", [
+    {
+      gti: "10000000000000000000000003",
+      title: "Synthetic Prime Film Two",
+    },
+  ]);
+
+  let secondLoaded = false;
+  function loadSecondPage() {
+    if (secondLoaded) return;
+    secondLoaded = true;
+    window.setTimeout(() => {
+      addGroup("5 August 2026", [
+        {
+          gti: "10000000000000000000000001",
+          title: "Synthetic Prime Film One",
+        },
+      ]);
+      addGroup("1 August 2026", [
+        {
+          gti: "10000000000000000000000002",
+          title: "Synthetic Prime Series - Season 1",
+          series: true,
+          episodeCount: 3,
+        },
+        {
+          gti: "10000000000000000000000004",
+          title: "Synthetic Prime Film Three",
+        },
+      ]);
+      trigger.remove();
+    }, 450);
+  }
+
+  window.addEventListener("scroll", loadSecondPage);
+</script>
+</body>
+</html>
